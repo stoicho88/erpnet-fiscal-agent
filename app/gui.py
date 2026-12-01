@@ -235,11 +235,16 @@ class MainWindow(QMainWindow):
         self.b_x.clicked.connect(lambda: self.device_op("x_report"))
         self.b_default = QPushButton("★  По подразбиране")
         self.b_default.clicked.connect(self.set_default_printer)
+        self.b_restart = QPushButton("Рестартирай ErpNet.FP")
+        self.b_restart.setToolTip("Рестартира Windows услугата ErpNetFPServer (иска администраторски права)")
+        self.b_restart.clicked.connect(self.restart_erpnet_service)
+        self.b_restart.setVisible(sys.platform == "win32")
         b_admin = QPushButton("Админ панел ErpNet.FP")
         b_admin.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(self.cfg.erpnet_url)))
         for b in (b_refresh, self.b_status, self.b_x, self.b_default):
             bar.addWidget(b)
         bar.addStretch()
+        bar.addWidget(self.b_restart)
         bar.addWidget(b_admin)
         v.addLayout(bar)
 
@@ -605,6 +610,21 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, title, text)
         self.refresh_devices()
 
+    def restart_erpnet_service(self) -> None:
+        """Рестарт на услугата с UAC запитване (ShellExecute runas)."""
+        if QMessageBox.question(self, APP_TITLE, "Да се рестартира ли ErpNet.FP?\n"
+                                "Печатът ще е недостъпен за няколко секунди.") != QMessageBox.Yes:
+            return
+        import ctypes
+        cmd = "/c net stop ErpNetFPServer & net start ErpNetFPServer"
+        rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", "cmd.exe", cmd, None, 0)
+        if rc <= 32:
+            log.error("Рестартът на ErpNet.FP е отказан (код %s)", rc)
+            return
+        log.info("ErpNet.FP се рестартира…")
+        self.erp_chip.set("ErpNet.FP", "рестартиране…", AMBER)
+        QTimer.singleShot(8000, self.refresh_devices)
+
     def set_default_printer(self) -> None:
         pid = self.selected_id()
         if pid:
@@ -720,6 +740,8 @@ def run(argv: list[str]) -> int:
     sock = QLocalSocket()
     sock.connectToServer(server_name)
     if sock.waitForConnected(300):
+        if "--minimized" in argv:          # автостарт, а програмата вече работи → тихо излизаме
+            return 0
         sock.write(b"show")
         sock.flush()
         sock.waitForBytesWritten(300)

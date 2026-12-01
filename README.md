@@ -27,8 +27,18 @@
   git tag v1.0.0 && git push origin v1.0.0
   ```
 
-Инсталаторът (Inno Setup, на български) не изисква администраторски права, слага програмата в
-стартирането на Windows и предлага да изтеглите ErpNet.FP, ако не е инсталиран (услугата `ErpNetFPServer`).
+Инсталаторът (Inno Setup, на български) е **един файл за всичко**:
+- **вграден ErpNet.FP** (официалният `ErpNet.FP.Setup.msi`, версия и SHA256 в `packaging/erpnet.env`).
+  Инсталира се тихо като Windows услуга `ErpNetFPServer`, само ако липсва или е по-стар.
+  Ако на компютъра има по-нов ErpNet.FP, не се пипа;
+- самата програма в `Program Files\ErpNetFiscalAgent`, автостарт с Windows и пряк път към админ панела на ErpNet.FP;
+- изисква администраторски права, защото инсталира услуга;
+- при деинсталиране пита дали да махне и ErpNet.FP (по подразбиране „Не“, защото други програми може да го ползват).
+
+CI проверява всеки build на Windows: тиха инсталация → услугата работи → ErpNet.FP отговаря на :8001 →
+повторна инсталация → деинсталация.
+
+Обновяване на ErpNet.FP: сменете `ERPNET_VERSION` и `ERPNET_SHA256` в `packaging/erpnet.env`.
 
 Ръчно сглобяване на Windows (Python 3.11+ и `winget install JRSoftware.InnoSetup`):
 ```powershell

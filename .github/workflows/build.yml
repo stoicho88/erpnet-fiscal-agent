@@ -58,12 +58,52 @@ jobs:
           if ($p.HasExited) { throw "Приложението спря веднага (код $($p.ExitCode))" }
           Stop-Process -Id $p.Id -Force
 
+      - name: Изтегляне на ErpNet.FP (SHA256 проверка)
+        id: erp
+        shell: pwsh
+        run: |
+          $v = python packaging/fetch_erpnet.py
+          "version=$v" >> $env:GITHUB_OUTPUT
+
       - name: Inno Setup
         shell: pwsh
         run: |
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
-          & $iscc "/DAppVersion=${{ steps.ver.outputs.version }}" packaging/installer.iss
+          & $iscc "/DAppVersion=${{ steps.ver.outputs.version }}" "/DErpNetVersion=${{ steps.erp.outputs.version }}" packaging/installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+
+      - name: Тест на инсталатора (тиха инсталация → услуга → деинсталация)
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem dist/installer/*.exe | Select-Object -First 1
+          $p = Start-Process $setup.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/TASKS="erpnet,autostart"','/LOG=setup.log' -Wait -PassThru
+          Get-Content setup.log -Tail 25
+          if ($p.ExitCode -ne 0) { throw "Инсталаторът върна код $($p.ExitCode)" }
+
+          $svc = Get-Service ErpNetFPServer -ErrorAction Stop
+          "Услуга ErpNetFPServer: $($svc.Status)"
+          if ($svc.Status -ne 'Running') { throw "ErpNet.FP услугата не работи" }
+
+          $ok = $false
+          foreach ($i in 1..30) {
+            try { $r = Invoke-WebRequest http://localhost:8001/printers -UseBasicParsing -TimeoutSec 5; "ErpNet.FP HTTP $($r.StatusCode): $($r.Content)"; $ok = $true; break }
+            catch { if ($_.Exception.Response) { "ErpNet.FP отговаря (HTTP $([int]$_.Exception.Response.StatusCode))"; $ok = $true; break }; Start-Sleep 2 }
+          }
+          if (-not $ok) { throw "ErpNet.FP не отговаря на порт 8001" }
+
+          $exe = Get-ChildItem "$env:ProgramFiles\ErpNetFiscalAgent\ErpNetFiscalAgent.exe" -ErrorAction Stop
+          "Агент: $($exe.FullName) $($exe.VersionInfo.FileVersion)"
+          if (-not (Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run).ErpNetFiscalAgent) { throw "Липсва автостарт" }
+
+          # повторна инсталация върху същата версия: задачата за ErpNet.FP трябва да липсва и да не чупи нищо
+          $p = Start-Process $setup.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/LOG=setup2.log' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Повторната инсталация върна $($p.ExitCode)" }
+
+          $u = Start-Process "$env:ProgramFiles\ErpNetFiscalAgent\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+          Start-Sleep 3
+          if (Test-Path "$env:ProgramFiles\ErpNetFiscalAgent\ErpNetFiscalAgent.exe") { throw "Деинсталацията не изтри програмата" }
+          "Деинсталирано (код $($u.ExitCode)); ErpNet.FP остава: $((Get-Service ErpNetFPServer).Status)"
 
       - uses: actions/upload-artifact@v4
         with:

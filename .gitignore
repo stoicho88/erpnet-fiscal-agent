@@ -8,3 +8,4 @@ packaging/version_info.txt
 unp_counter.json
 pos_sim_unp.json
 agent_journal.json
+vendor/
