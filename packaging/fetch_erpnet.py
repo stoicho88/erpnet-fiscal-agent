@@ -2,10 +2,13 @@
 import hashlib
 import sys
 import urllib.request
+
+for _s in (sys.stdout, sys.stderr):
+    _s.reconfigure(encoding="utf-8", errors="replace")
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-env = dict(l.split("=", 1) for l in (ROOT / "packaging" / "erpnet.env").read_text().splitlines()
+env = dict(l.split("=", 1) for l in (ROOT / "packaging" / "erpnet.env").read_text("utf-8").splitlines()
            if l and not l.startswith("#"))
 ver, sha = env["ERPNET_VERSION"].strip(), env["ERPNET_SHA256"].strip().lower()
 dest = ROOT / "vendor" / "ErpNet.FP.Setup.msi"
