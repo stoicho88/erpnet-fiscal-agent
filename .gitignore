@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv*/
+build/
+dist/
+packaging/version_info.txt
+*.json.tmp
+unp_counter.json
+pos_sim_unp.json
+agent_journal.json

@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<html lang="bg">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>POS → ErpNet.FP тест</title>
+<style>
+  :root { --b:#d0d5dd; --ok:#067647; --err:#b42318; --warn:#b54708; --pri:#1849a9; }
+  * { box-sizing: border-box; }
+  body { font: 14px/1.45 system-ui, sans-serif; margin: 0; background: #f5f6f8; color: #101828; }
+  main { max-width: 1050px; margin: 24px auto; padding: 0 16px; display: grid; gap: 16px; grid-template-columns: 1fr 1fr; }
+  section { background: #fff; border: 1px solid var(--b); border-radius: 10px; padding: 16px; }
+  section.wide { grid-column: 1 / -1; }
+  h1 { font-size: 20px; margin: 0 0 4px; grid-column: 1/-1; }
+  h2 { font-size: 15px; margin: 0 0 12px; }
+  label { display: block; font-size: 12px; color: #475467; margin: 8px 0 3px; }
+  input, select { width: 100%; padding: 7px 9px; border: 1px solid var(--b); border-radius: 6px; font: inherit; }
+  table { width: 100%; border-collapse: collapse; }
+  td, th { padding: 4px; text-align: left; font-size: 13px; }
+  th { color: #475467; font-weight: 500; }
+  td input { padding: 5px 6px; }
+  .row { display: flex; gap: 8px; align-items: end; }
+  .row > * { flex: 1; }
+  button { padding: 9px 14px; border-radius: 6px; border: 1px solid var(--b); background: #fff; font: inherit; cursor: pointer; }
+  button.pri { background: var(--pri); border-color: var(--pri); color: #fff; font-weight: 600; }
+  button:disabled { opacity: .5; cursor: wait; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+  #log { font: 12px/1.5 ui-monospace, monospace; background: #0c111d; color: #d0d5dd; border-radius: 8px; padding: 12px;
+         height: 330px; overflow: auto; white-space: pre-wrap; margin: 0; }
+  .l-ok { color: #75e0a7; } .l-err { color: #fda29b; } .l-warn { color: #fec84b; } .l-dim { color: #85888e; }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 99px; font-size: 12px; background: #f2f4f7; }
+  .total { font-size: 18px; font-weight: 700; text-align: right; margin-top: 8px; }
+  #printerInfo { font-size: 12px; color: #475467; margin-top: 6px; min-height: 18px; }
+  @media (max-width: 800px) { main { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Фискален бон → ErpNet.FP</h1>
+
+  <section>
+    <h2>Настройки</h2>
+    <label>POS бекенд (FastAPI)</label>
+    <input id="backendUrl" value="http://localhost:8000">
+    <label>ErpNet.FP сървър</label>
+    <div class="row">
+      <input id="erpnetUrl" value="http://localhost:8001">
+      <button id="btnLoad" style="flex:0 0 auto">Зареди апаратите</button>
+    </div>
+    <label>Касов апарат (printerId)</label>
+    <select id="printerSelect"><option value="">— натисни „Зареди апаратите“ —</option></select>
+    <label>…или въведи printerId ръчно</label>
+    <input id="printerIdManual" placeholder="напр. dt517985">
+    <div id="printerInfo"></div>
+    <div class="row">
+      <div><label>ИН на ФУ (за УНП)</label><input id="deviceSerial" value="DT000000" maxlength="8"></div>
+      <div><label>Код оператор (4 знака)</label><input id="operatorCode" value="0001" maxlength="4"></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Количка</h2>
+    <table>
+      <thead><tr><th>Артикул</th><th style="width:70px">Кол.</th><th style="width:80px">Цена</th><th style="width:60px">ДДС</th><th></th></tr></thead>
+      <tbody id="cart"></tbody>
+    </table>
+    <button id="btnAdd" style="margin-top:6px">+ ред</button>
+    <div class="row">
+      <div><label>Плащане</label><select id="payment"></select></div>
+      <div><label>Дадена сума (само в брой)</label><input id="cashGiven" type="number" step="0.01" placeholder="без ресто"></div>
+    </div>
+    <div class="total">Общо: <span id="total">0.00</span></div>
+    <div class="actions">
+      <button class="pri" id="btnPrint">Издай фискален бон</button>
+      <button id="btnAgent" title="През WebSocket агента (agent/fiscal_agent.py)">Печат през агент</button>
+      <button id="btnStatus">Статус</button>
+      <button id="btnX">X отчет</button>
+    </div>
+  </section>
+
+  <section class="wide">
+    <h2>Лог</h2>
+    <pre id="log"></pre>
+  </section>
+</main>
+
+<script>
+// Видове плащане от ErpNet.FP (Core/Payment.cs)
+const PAYMENT_LABELS = {
+  "cash": "В брой", "card": "С карта", "check": "Чек", "coupons": "Ваучер", "ext-coupons": "Външен ваучер",
+  "packaging": "Амбалаж", "internal-usage": "Вътрешно обслужване", "damage": "Повреди",
+  "bank": "Банков превод", "reserved1": "Резерв 1 / НЗОК", "reserved2": "Резерв 2",
+};
+const ERROR_CODES = {
+  E101: "Апаратът не отговаря (изключен / изваден кабел)", E108: "Апаратът е зает с друга връзка",
+  E201: "Фискалната памет е пълна", E206: "КЛЕН/SD картата е пълна",
+  E301: "Няма хартия", E302: "Отворен капак на принтера", E303: "Повреда в печатащия механизъм",
+  E401: "Синтактична грешка", E403: "Стойност извън граници (напр. твърде дълъг текст)",
+  E404: "Командата не е позволена сега (има отворен бон?)", E406: "Невалидно плащане",
+  E407: "Невалиден артикул", E408: "Грешна парола на оператор", E410: "Празен бон",
+  E411: "Невалидна данъчна група", E412: "Не се поддържа от апарата", E413: "Не е реализирано в драйвера",
+  E502: "Блокиран – липсва Z отчет над 24 часа", E509: "Буферите към НАП са пълни",
+  E601: "Таймаут на ПОС терминала", E603: "Плащането е отказано",
+};
+
+const $ = (id) => document.getElementById(id);
+let printers = {};          // DeviceInfo от GET /printers
+let pendingUnp = null;      // пазим УНП до успешен печат, за да не се генерира нов при повторен опит
+
+// ------------------------------------------------------------ лог
+function log(text, cls = "") {
+  const line = document.createElement("span");
+  if (cls) line.className = "l-" + cls;
+  line.textContent = `[${new Date().toLocaleTimeString("bg-BG")}] ${text}\n`;
+  $("log").appendChild(line);
+  $("log").scrollTop = $("log").scrollHeight;
+}
+
+// ------------------------------------------------------------ грешки
+class FiscalError extends Error {
+  constructor(code, text, details) { super(text); this.code = code; this.details = details; }
+}
+
+/** fetch с таймаут + разпознаване на „сървърът не работи“ срещу „CORS“. */
+async function fetchJson(url, opts = {}, timeoutMs = 35000) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), timeoutMs);
+  let res;
+  try {
+    res = await fetch(url, { ...opts, signal: ctrl.signal,
+      headers: { "Content-Type": "application/json", ...(opts.headers || {}) } });
+  } catch (e) {
+    if (e.name === "AbortError")
+      throw new FiscalError("TIMEOUT", `Няма отговор от ${url} за ${timeoutMs / 1000} сек. ` +
+        "Апаратът може да е изключен или зает. НЕ повтаряйте, преди да проверите дали бонът е отпечатан!");
+    // TypeError: Failed to fetch → или сървърът не работи, или CORS блокира отговора.
+    // no-cors заявка минава при работещ сървър (дори с CORS проблем) → така ги различаваме.
+    const alive = await fetch(new URL(url).origin, { mode: "no-cors" }).then(() => true, () => false);
+    if (alive)
+      throw new FiscalError("CORS", `Сървърът ${new URL(url).origin} работи, но браузърът блокира отговора (CORS). ` +
+        "За ErpNet.FP: добавете този адрес в AllowedOrigins (или *) в appsettings.json. " +
+        "За бекенда: CORS_ORIGINS. Не отваряйте страницата от file:// – използвайте http://localhost:8000/");
+    throw new FiscalError("DOWN", `Няма връзка с ${new URL(url).origin} – сървърът не е стартиран или е на друг порт.`);
+  } finally { clearTimeout(t); }
+
+  let body = null;
+  try { body = await res.json(); } catch { /* празно тяло */ }
+  if (res.status === 404) throw new FiscalError("NOT_FOUND", `Няма такъв апарат/адрес (${url})`);
+  if (res.status === 405) throw new FiscalError("NOT_READY", "ErpNet.FP още търси апарати – опитайте след няколко секунди");
+  if (!res.ok) {
+    const d = body?.detail;
+    if (d && typeof d === "object" && d.code) throw new FiscalError(d.code, d.text, d.details);
+    if (Array.isArray(d)) throw new FiscalError("VALIDATION", d.map(x => `${x.loc.slice(1).join(".")}: ${x.msg}`).join("; "));
+    throw new FiscalError("HTTP_" + res.status, JSON.stringify(body ?? res.statusText));
+  }
+  return body;
+}
+
+/** ErpNet.FP връща HTTP 200 и {"ok": false, messages:[...]} при грешка на апарата. */
+function checkErpNet(resp) {
+  const ok = resp?.ok === true || String(resp?.ok).toLowerCase() === "true";
+  const msgs = resp?.messages || [];
+  for (const m of msgs.filter(m => m.type === "warning"))
+    log(`Предупреждение ${m.code || ""}: ${ERROR_CODES[m.code] || m.text}`, "warn");
+  if (!ok) {
+    const e = msgs.find(m => m.type === "error") || {};
+    throw new FiscalError(e.code || "E999", ERROR_CODES[e.code] || e.text || "Грешка от касовия апарат",
+      msgs.map(m => `[${m.type} ${m.code || ""}] ${m.text}`));
+  }
+  return resp;
+}
+
+function showError(e, prefix) {
+  log(`${prefix}: ${e.code ? e.code + " – " : ""}${e.message}`, "err");
+  (e.details || []).forEach(d => log("   " + d, "dim"));
+}
+
+// ------------------------------------------------------------ апарати
+function currentPrinterId() { return $("printerIdManual").value.trim().toLowerCase() || $("printerSelect").value; }
+function erp() { return $("erpnetUrl").value.replace(/\/$/, ""); }
+function backend() { return $("backendUrl").value.replace(/\/$/, ""); }
+
+async function loadPrinters() {
+  try {
+    printers = await fetchJson(`${erp()}/printers`, {}, 10000);
+    const ids = Object.keys(printers);
+    $("printerSelect").innerHTML = ids.length
+      ? ids.map(id => `<option value="${id}">${id} — ${printers[id].manufacturer} ${printers[id].model}</option>`).join("")
+      : `<option value="">няма открити апарати</option>`;
+    log(`Открити апарати: ${ids.length}`, ids.length ? "ok" : "warn");
+    ids.forEach(id => log(`   ${id}  ${printers[id].manufacturer} ${printers[id].model}  ${printers[id].uri}`, "dim"));
+    onPrinterChange();
+  } catch (e) { showError(e, "Зареждане на апаратите"); }
+}
+
+function onPrinterChange() {
+  const info = printers[currentPrinterId()];
+  const types = info?.supportedPaymentTypes?.length ? info.supportedPaymentTypes : ["cash", "card"];
+  const prev = $("payment").value;
+  $("payment").innerHTML = types.map(t => `<option value="${t}">${PAYMENT_LABELS[t] || t}</option>`).join("");
+  if (types.includes(prev)) $("payment").value = prev;
+  $("printerInfo").innerHTML = info
+    ? `<span class="pill">${info.manufacturer} ${info.model}</span> текст ≤ ${info.itemTextMaxLength} зн., ` +
+      `коментар ≤ ${info.commentTextMaxLength} зн. ${info.supportsInvoice ? "· фактури" : ""}`
+    : "";
+  if (info?.serialNumber) $("deviceSerial").value = info.serialNumber;
+  pendingUnp = null;
+}
+
+/** Съкращава текстовете по лимитите на апарата (Datecs DP-25 = 22 знака, Tremol = 32 …). */
+function adaptToPrinter(receipt) {
+  const info = printers[currentPrinterId()];
+  if (!info) return receipt;
+  for (const [n, it] of receipt.items.entries()) {
+    const isComment = it.type === "comment" || it.type === "footer-comment";
+    const max = isComment ? info.commentTextMaxLength : info.itemTextMaxLength;
+    if (max && it.text.length > max) {
+      log(`Ред ${n + 1}: „${it.text}“ е съкратен до ${max} знака`, "warn");
+      it.text = it.text.slice(0, max);
+    }
+  }
+  if (info.operatorPasswordMaxLength === 0) delete receipt.operatorPassword;
+  return receipt;
+}
+
+// ------------------------------------------------------------ количка
+function addRow(name = "", qty = 1, price = "", vat = 2) {
+  const tr = document.createElement("tr");
+  tr.innerHTML = `<td><input class="n" value="${name}"></td><td><input class="q" type="number" step="0.001" value="${qty}"></td>` +
+    `<td><input class="p" type="number" step="0.01" value="${price}"></td>` +
+    `<td><select class="v">${[1,2,3,4,5,6,7,8].map(g => `<option ${g === vat ? "selected" : ""}>${g}</option>`).join("")}</select></td>` +
+    `<td><button class="del" title="Махни">×</button></td>`;
+  tr.querySelector(".del").onclick = () => { tr.remove(); recalc(); };
+  tr.querySelectorAll("input,select").forEach(i => i.oninput = recalc);
+  $("cart").appendChild(tr);
+  recalc();
+}
+
+function cartPayload() {
+  const items = [...$("cart").children].map(tr => ({
+    name: tr.querySelector(".n").value,
+    quantity: tr.querySelector(".q").value,
+    unit_price: tr.querySelector(".p").value,
+    vat_group: +tr.querySelector(".v").value,
+  }));
+  const cash = $("cashGiven").value;
+  return {
+    items, payment_method: $("payment").value || "cash",
+    cash_given: cash && $("payment").value === "cash" ? cash : null,
+    device_serial: $("deviceSerial").value.trim().toUpperCase(),
+    operator_code: $("operatorCode").value.trim().toUpperCase(),
+    unp: pendingUnp, footer: "Благодарим Ви!",
+  };
+}
+
+function recalc() {
+  const sum = [...$("cart").children].reduce((s, tr) =>
+    s + Math.round(+tr.querySelector(".q").value * +tr.querySelector(".p").value * 100) / 100, 0);
+  $("total").textContent = sum.toFixed(2);
+  pendingUnp = null;     // количката е променена → нова продажба
+}
+
+// ------------------------------------------------------------ действия
+async function withBusy(fn) {
+  document.querySelectorAll("button").forEach(b => b.disabled = true);
+  try { await fn(); } finally { document.querySelectorAll("button").forEach(b => b.disabled = false); }
+}
+
+async function printDirect() {
+  const printerId = currentPrinterId();
+  if (!printerId) return log("Изберете или въведете printerId", "err");
+
+  // 1) Бекендът валидира количката и генерира УНП + JSON за ErpNet.FP
+  let prepared;
+  try {
+    prepared = await fetchJson(`${backend()}/api/prepare-receipt`, { method: "POST", body: JSON.stringify(cartPayload()) }, 10000);
+  } catch (e) { return showError(e, "Бекенд /api/prepare-receipt"); }
+  pendingUnp = prepared.unp;
+  log(`УНП ${prepared.unp}, сума ${prepared.total}`, "dim");
+  const receipt = adaptToPrinter(prepared.receipt);
+
+  // 2) Браузърът праща директно към локалния ErpNet.FP
+  try {
+    log(`→ POST ${erp()}/printers/${printerId}/receipt`, "dim");
+    const res = checkErpNet(await fetchJson(`${erp()}/printers/${printerId}/receipt`,
+      { method: "POST", body: JSON.stringify(receipt) }, 35000));
+    log(`✓ Бон №${res.receiptNumber} от ${res.receiptDateTime}, сума ${res.receiptAmount}, ФП ${res.fiscalMemorySerialNumber}`, "ok");
+    pendingUnp = null;
+  } catch (e) {
+    showError(e, "Печат");
+    if (e.code === "TIMEOUT") log(`УНП ${pendingUnp} е запазен – при повторен опит ще се използва същият.`, "warn");
+  }
+}
+
+async function printViaAgent() {
+  try {
+    const body = { ...cartPayload(), printer_id: currentPrinterId() || null };
+    const res = await fetchJson(`${backend()}/api/agents/print-receipt`, { method: "POST", body: JSON.stringify(body) }, 50000);
+    pendingUnp = res.unp;
+    (res.warnings || []).forEach(w => log(w, "warn"));
+    const f = res.fiscal || {};
+    log(`✓ [агент → ${res.printerId}] Бон №${f.receiptNumber}, сума ${f.receiptAmount}, УНП ${res.unp}` +
+        (res.duplicate ? " (вече отпечатан – не е повторен)" : ""), "ok");
+    pendingUnp = null;
+  } catch (e) {
+    showError(e, "Печат през агент");
+    if (["POS_AGENT_TIMEOUT", "AGENT_TIMEOUT"].includes(e.code))
+      log("Повторното натискане ще изпрати СЪЩИЯ УНП – агентът няма да отпечата бона два пъти.", "warn");
+  }
+}
+
+async function simpleOp(method, path, label) {
+  const printerId = currentPrinterId();
+  if (!printerId) return log("Изберете printerId", "err");
+  try {
+    const res = checkErpNet(await fetchJson(`${erp()}/printers/${printerId}/${path}`, { method }, 35000));
+    log(`✓ ${label}: ${JSON.stringify(res)}`, "ok");
+  } catch (e) { showError(e, label); }
+}
+
+// ------------------------------------------------------------ init
+$("btnLoad").onclick = () => withBusy(loadPrinters);
+$("btnAdd").onclick = () => addRow();
+$("btnPrint").onclick = () => withBusy(printDirect);
+$("btnAgent").onclick = () => withBusy(printViaAgent);
+$("btnStatus").onclick = () => withBusy(() => simpleOp("GET", "status", "Статус"));
+$("btnX").onclick = () => withBusy(() => simpleOp("POST", "xreport", "X отчет"));
+$("printerSelect").onchange = onPrinterChange;
+$("printerIdManual").oninput = onPrinterChange;
+$("payment").onchange = () => { pendingUnp = null; };
+
+addRow("Кафе еспресо", 2, "2.50");
+addRow("Сандвич с пилешко филе и печени зеленчуци", 1, "6.90");
+onPrinterChange();
+if (location.protocol === "file:") log("Отворено от file:// – по-добре използвайте http://localhost:8000/", "warn");
+loadPrinters();
+</script>
+</body>
+</html>

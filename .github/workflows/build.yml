@@ -1,0 +1,78 @@
+name: Build & test
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write          # за GitHub Release при tag
+
+jobs:
+  test:
+    name: Тест (симулатори, 10 апарата)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -r requirements.txt
+      - name: Автоматичен тест агент ↔ POS ↔ ErpNet.FP mock
+        run: |
+          MOCK_DELAY=0.05 python simulators/erpnet_fp_mock.py &
+          sleep 3
+          python agent/fiscal_agent.py --pos ws://127.0.0.1:8765/ws/agent &
+          python simulators/pos_simulator.py --auto
+
+  windows:
+    name: Windows инсталатор
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+
+      - name: Версия
+        id: ver
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $v = $env:GITHUB_REF_NAME.Substring(1)
+            (Get-Content app/__init__.py) -replace '__version__ = ".*"', "__version__ = `"$v`"" | Set-Content app/__init__.py
+          }
+          pip install -r requirements-app.txt pyinstaller
+          $v = python packaging/make_version_info.py
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: PyInstaller
+        run: pyinstaller packaging/ErpNetFiscalAgent.spec --noconfirm --clean
+
+      - name: Проверка, че .exe стартира (импорти)
+        shell: pwsh
+        run: |
+          $p = Start-Process dist/ErpNetFiscalAgent/ErpNetFiscalAgent.exe -ArgumentList "--minimized" -PassThru
+          Start-Sleep 8
+          if ($p.HasExited) { throw "Приложението спря веднага (код $($p.ExitCode))" }
+          Stop-Process -Id $p.Id -Force
+
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc "/DAppVersion=${{ steps.ver.outputs.version }}" packaging/installer.iss
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ErpNetFiscalAgent-Setup-${{ steps.ver.outputs.version }}
+          path: dist/installer/*.exe
+
+      - name: GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/installer/*.exe
+          generate_release_notes: true
