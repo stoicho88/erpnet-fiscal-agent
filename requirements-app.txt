@@ -1,3 +1,4 @@
 # Desktop приложение (агент + GUI)
 -r requirements.txt
 PySide6-Essentials>=6.7
+pyserial>=3.5

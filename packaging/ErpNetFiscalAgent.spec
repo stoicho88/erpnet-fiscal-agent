@@ -20,7 +20,7 @@ a = Analysis(
     [str(ROOT / "run_app.py")],
     pathex=[str(ROOT)],
     datas=[(str(ROOT / "assets" / "icon.png"), "assets"), (str(ROOT / "assets" / "icon.ico"), "assets")],
-    hiddenimports=["websockets.asyncio.client"],
+    hiddenimports=["websockets.asyncio.client", "serial.tools.list_ports"],
     excludes=EXCLUDES,
     noarchive=False,
 )

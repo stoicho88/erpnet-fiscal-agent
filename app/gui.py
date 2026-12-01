@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
                                QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
 from agent.fiscal_agent import FiscalAgent
-from app import __version__, autostart
+from app import __version__, autostart, ports
 from app.config import APP_NAME, APP_TITLE, AppConfig, data_dir, log_dir
 from common.erpnet import DRIVERS, ERROR_CODES, ErpNetClient, ErpNetError, driver_for, is_ok
 
@@ -44,6 +44,7 @@ class Bridge(QObject):
     agent_event = Signal(str, dict)
     log_line = Signal(str, int)
     devices_loaded = Signal(dict, dict, str)        # infos, statuses, error
+    ports_loaded = Signal(object, object)           # list[ComPort], list[ProblemDevice]
     op_done = Signal(str, bool, str)                # заглавие, ok, текст
 
 
@@ -181,7 +182,10 @@ class MainWindow(QMainWindow):
         root.addLayout(self._build_header())
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_devices_tab(), "Касови апарати")
-        self.tabs.addTab(self._build_settings_tab(), "Настройки")
+        self.ports_tab = self._build_ports_tab()
+        self.tabs.addTab(self.ports_tab, "COM портове")
+        self.settings_tab = self._build_settings_tab()
+        self.tabs.addTab(self.settings_tab, "Настройки")
         self.tabs.addTab(self._build_log_tab(), "Журнал")
         root.addWidget(self.tabs)
         self.setCentralWidget(central)
@@ -190,6 +194,10 @@ class MainWindow(QMainWindow):
         self.bridge.agent_event.connect(self.on_agent_event)
         self.bridge.log_line.connect(self.on_log_line)
         self.bridge.devices_loaded.connect(self.on_devices_loaded)
+        self.bridge.ports_loaded.connect(self.on_ports_loaded)
+        self.com_ports: list = []
+        self.problem_devices: list = []
+        self.empty_base = ""
         self.bridge.op_done.connect(self.on_op_done)
         self._setup_logging()
 
@@ -203,7 +211,7 @@ class MainWindow(QMainWindow):
         if cfg.autostart_agent and not cfg.validate():
             QTimer.singleShot(300, self.start_agent)
         elif cfg.validate():
-            self.tabs.setCurrentIndex(1)
+            self.tabs.setCurrentWidget(self.settings_tab)
             log.warning("Попълнете настройките: %s", "; ".join(cfg.validate()))
         if not start_hidden:
             self.show()
@@ -276,6 +284,53 @@ class MainWindow(QMainWindow):
         v.addWidget(self.details, 1)
         self._update_buttons()
         return w
+
+    def _build_ports_tab(self) -> QWidget:
+        w = QWidget()
+        v = QVBoxLayout(w)
+        bar = QHBoxLayout()
+        b = QPushButton("⟳  Обнови")
+        b.clicked.connect(self.refresh_ports)
+        bar.addWidget(b)
+        if sys.platform == "win32":
+            b_dm = QPushButton("Диспечер на устройствата")
+            b_dm.clicked.connect(lambda: __import__("subprocess").Popen(["mmc", "devmgmt.msc"]))
+            bar.addWidget(b_dm)
+        bar.addStretch()
+        v.addLayout(bar)
+
+        self.ports_diag = QLabel()
+        self.ports_diag.setWordWrap(True)
+        self.ports_diag.setVisible(False)
+        self.ports_diag.setStyleSheet("padding:8px; background:#fffaeb; border:1px solid #fedf89; border-radius:6px;")
+        v.addWidget(self.ports_diag)
+
+        v.addWidget(QLabel("<b>COM портове, които Windows вижда</b>"))
+        self.ports_table = QTableWidget(0, 6)
+        self.ports_table.setHorizontalHeaderLabels(["Порт", "Описание", "Производител", "VID:PID", "Вероятно", "Касов апарат"])
+        self._style_table(self.ports_table)
+        v.addWidget(self.ports_table, 3)
+
+        self.problems_title = QLabel("<b>USB устройства без драйвер или с грешка</b>")
+        v.addWidget(self.problems_title)
+        self.problems_table = QTableWidget(0, 4)
+        self.problems_table.setHorizontalHeaderLabels(["Устройство", "Проблем", "Вероятно", "Instance ID"])
+        self._style_table(self.problems_table)
+        v.addWidget(self.problems_table, 2)
+        self.problems_empty = QLabel()
+        self.problems_empty.setStyleSheet("color:#475467;")
+        v.addWidget(self.problems_empty)
+        return w
+
+    @staticmethod
+    def _style_table(t: QTableWidget) -> None:
+        t.setSelectionBehavior(QAbstractItemView.SelectRows)
+        t.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        t.verticalHeader().setVisible(False)
+        t.setAlternatingRowColors(True)
+        hh = t.horizontalHeader()
+        hh.setSectionResizeMode(QHeaderView.ResizeToContents)
+        hh.setStretchLastSection(True)
 
     def _build_settings_tab(self) -> QWidget:
         w = QWidget()
@@ -422,7 +477,7 @@ class MainWindow(QMainWindow):
         errs = self.cfg.validate()
         if errs:
             QMessageBox.warning(self, APP_TITLE, "Попълнете настройките:\n\n• " + "\n• ".join(errs))
-            self.tabs.setCurrentIndex(1)
+            self.tabs.setCurrentWidget(self.settings_tab)
             return
         self.runner.start(self.cfg)
         self.set_agent_state("connecting")
@@ -522,13 +577,60 @@ class MainWindow(QMainWindow):
         has = bool(infos)
         self.table.setVisible(has)
         self.empty.setVisible(not has)
-        self.empty.setText(
+        self.empty_base = (
             f"<b>{err}</b><br><br>Проверете дали услугата ErpNet.FP е стартирана и адресът в „Настройки“ е верен."
             if err else
             "<b>Не са открити касови апарати.</b><br><br>Свържете апарата (USB/COM/LAN) и го включете. "
             "ErpNet.FP ги търси автоматично (мрежовите SIS апарати се добавят ръчно в appsettings.json).")
+        self.empty.setText(self.empty_base)
         self._fill_printer_combo()
         self.show_details()
+        self.refresh_ports()
+
+    def refresh_ports(self) -> None:
+        uris = {pid: i.get("uri", "") for pid, i in self.infos.items()}
+
+        def work():
+            com = ports.list_com_ports(uris)
+            probs = ports.list_problem_devices()
+            self.bridge.ports_loaded.emit(com, probs)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_ports_loaded(self, com: list, probs: list) -> None:
+        self.com_ports, self.problem_devices = com, probs
+        t = self.ports_table
+        t.setRowCount(0)
+        for cp in com:
+            r = t.rowCount()
+            t.insertRow(r)
+            used = ", ".join(cp.used_by)
+            for c, val in enumerate([cp.device, cp.description, cp.manufacturer, cp.vid_pid, cp.hint,
+                                     ("✓ " + used) if used else "—"]):
+                it = QTableWidgetItem(val)
+                if c == 5 and used:
+                    it.setForeground(QBrush(QColor(GREEN)))
+                t.setItem(r, c, it)
+        pt = self.problems_table
+        pt.setRowCount(0)
+        for d in probs:
+            r = pt.rowCount()
+            pt.insertRow(r)
+            for c, val in enumerate([d.name, d.problem, d.hint, d.instance_id]):
+                it = QTableWidgetItem(val)
+                if c == 1:
+                    it.setForeground(QBrush(QColor(RED)))
+                pt.setItem(r, c, it)
+        pt.setVisible(bool(probs))
+        self.problems_empty.setVisible(not probs)
+        self.problems_empty.setText("✓ Няма USB устройства с проблем." if sys.platform == "win32"
+                                    else "Проверката за липсващи драйвери работи само под Windows.")
+        diag = ports.diagnose(com, probs, len(self.infos))
+        self.ports_diag.setText("⚠ " + diag if diag else "")
+        self.ports_diag.setVisible(bool(diag))
+        self.tabs.setTabText(self.tabs.indexOf(self.ports_tab), "COM портове ⚠" if probs else "COM портове")
+        if not self.infos:
+            self.empty.setText(self.empty_base + (f"<br><br><span style='color:{AMBER}'>⚠ {diag}</span>" if diag else ""))
 
     @staticmethod
     def _status_text(st: Optional[dict]) -> tuple[str, str]:
