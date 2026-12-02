@@ -86,6 +86,8 @@ class AppConfig:
     autostart_agent: bool = True          # агентът тръгва веднага при стартиране на приложението
     start_minimized: bool = False
     status_refresh_sec: int = 60          # 0 = без автоматична проверка на апаратите
+    net_autoscan: bool = True             # търсене на мрежови апарати при стартиране
+    net_ranges: str = ""                  # празно = /24 около локалните адреси
 
     @classmethod
     def path(cls) -> Path:

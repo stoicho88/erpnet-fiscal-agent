@@ -25,6 +25,7 @@ jobs:
           sleep 3
           python agent/fiscal_agent.py --pos ws://127.0.0.1:8765/ws/agent &
           python simulators/pos_simulator.py --auto
+          python tests/netscan_check.py
 
   windows:
     name: Windows инсталатор
@@ -48,7 +49,7 @@ jobs:
           "version=$v" >> $env:GITHUB_OUTPUT
 
       - name: COM портове / PnP диагностика (истински Windows)
-        run: python -c "from app import ports; c=ports.list_com_ports(); d=ports.list_problem_devices(); print('COM:', [(x.device, x.description, x.vid_pid) for x in c]); print('Проблемни:', d); print(ports.diagnose(c, d, 0))"
+        run: python -c "from app import ports; c=ports.list_com_ports(); d=ports.list_problem_devices(); print('COM:', [(x.device, x.description, x.vid_pid) for x in c]); print('Проблемни:', d); print(ports.diagnose(c, d, 0)); from app import netscan as n; print('Мрежи:', n.default_networks(), 'ARP:', len(n.arp_table()))"
         env: { PYTHONIOENCODING: utf-8 }
 
       - name: PyInstaller

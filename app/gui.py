@@ -20,7 +20,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
                                QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
 from agent.fiscal_agent import FiscalAgent
-from app import __version__, autostart, ports
+from app import __version__, autostart, netscan, ports
+from app.netdialog import AddNetworkPrinterDialog
 from app.config import APP_NAME, APP_TITLE, AppConfig, data_dir, log_dir
 from common.erpnet import DRIVERS, ERROR_CODES, ErpNetClient, ErpNetError, driver_for, is_ok
 
@@ -45,6 +46,9 @@ class Bridge(QObject):
     log_line = Signal(str, int)
     devices_loaded = Signal(dict, dict, str)        # infos, statuses, error
     ports_loaded = Signal(object, object)           # list[ComPort], list[ProblemDevice]
+    scan_progress = Signal(int, int)
+    scan_done = Signal(object, str)                 # list[Found], грешка
+    remove_done = Signal(bool, str)
     op_done = Signal(str, bool, str)                # заглавие, ok, текст
 
 
@@ -198,6 +202,16 @@ class MainWindow(QMainWindow):
         self.com_ports: list = []
         self.problem_devices: list = []
         self.empty_base = ""
+        self.configured: dict[str, dict] = {}
+        self.net_found: list = []
+        self.net_seen: set[str] = set()
+        self.scanning = False
+        self.scanned_once = False
+        self.bridge.scan_progress.connect(lambda d, t: self.net_status.setText(f"Търсене в мрежата… {d}/{t}"))
+        self.bridge.scan_done.connect(self.on_scan_done)
+        self.bridge.remove_done.connect(self.on_remove_done)
+        if cfg.net_autoscan:
+            QTimer.singleShot(1500, self.scan_network)
         self.bridge.op_done.connect(self.on_op_done)
         self._setup_logging()
 
@@ -249,7 +263,14 @@ class MainWindow(QMainWindow):
         self.b_restart.setVisible(sys.platform == "win32")
         b_admin = QPushButton("Админ панел ErpNet.FP")
         b_admin.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(self.cfg.erpnet_url)))
-        for b in (b_refresh, self.b_status, self.b_x, self.b_default):
+        self.b_scan = QPushButton("🔍  Търси в мрежата")
+        self.b_scan.clicked.connect(self.scan_network)
+        b_add = QPushButton("+  Мрежов апарат")
+        b_add.clicked.connect(lambda: self.add_network_printer())
+        self.b_remove = QPushButton("Премахни")
+        self.b_remove.setToolTip("Премахва ръчно добавен (мрежов) апарат от ErpNet.FP")
+        self.b_remove.clicked.connect(self.remove_printer)
+        for b in (b_refresh, self.b_status, self.b_x, self.b_default, self.b_scan, b_add, self.b_remove):
             bar.addWidget(b)
         bar.addStretch()
         bar.addWidget(self.b_restart)
@@ -281,7 +302,22 @@ class MainWindow(QMainWindow):
         self.details.setFrameShape(QFrame.StyledPanel)
         self.details.setStyleSheet("padding:10px; background:#f9fafb;")
         self.details.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        self.details.setMinimumHeight(118)
         v.addWidget(self.details, 1)
+
+        net_head = QHBoxLayout()
+        self.net_title = QLabel("<b>Намерени в мрежата, още не са добавени</b>")
+        self.net_status = QLabel("")
+        self.net_status.setStyleSheet("color:#667085;")
+        net_head.addWidget(self.net_title)
+        net_head.addStretch()
+        net_head.addWidget(self.net_status)
+        v.addLayout(net_head)
+        self.net_table = QTableWidget(0, 5)
+        self.net_table.setHorizontalHeaderLabels(["Адрес", "Тип", "Име / MAC", "Бележка", ""])
+        self._style_table(self.net_table)
+        self.net_table.setMaximumHeight(160)
+        v.addWidget(self.net_table)
         self._update_buttons()
         return w
 
@@ -374,6 +410,13 @@ class MainWindow(QMainWindow):
         f2.addRow("Адрес:", erp_row)
         f2.addRow("Апарат по подразбиране:", self.c_printer)
         f2.addRow("Проверка на апаратите на:", self.s_refresh)
+        self.e_ranges = QLineEdit(self.cfg.net_ranges)
+        self.e_ranges.setPlaceholderText("автоматично: " + (", ".join(netscan.default_networks()) or "няма мрежа")
+                                         + "   (пример: 192.168.1.0/24, 10.0.0.20-60)")
+        self.k_scan = QCheckBox("Търси мрежови касови апарати при стартиране")
+        self.k_scan.setChecked(self.cfg.net_autoscan)
+        f2.addRow("Мрежи за търсене:", self.e_ranges)
+        f2.addRow("", self.k_scan)
         f2.addRow("", dl)
 
         g3 = QGroupBox("Стартиране")
@@ -533,6 +576,11 @@ class MainWindow(QMainWindow):
                             return pid, {"ok": False, "messages": [{"type": "error", "text": str(e) or "таймаут"}]}
                     with ThreadPoolExecutor(8) as ex:
                         statuses = dict(ex.map(st, infos))
+                    try:
+                        configured = c.get("/service/printers").json()
+                    except Exception:
+                        configured = {}
+                    statuses["__configured__"] = configured
             except httpx.ConnectError:
                 err = f"ErpNet.FP не отговаря на {url}" + erpnet_service_hint()
             except httpx.HTTPStatusError as e:
@@ -545,6 +593,9 @@ class MainWindow(QMainWindow):
         threading.Thread(target=work, daemon=True).start()
 
     def on_devices_loaded(self, infos: dict, statuses: dict, err: str) -> None:
+        if "__configured__" in statuses:
+            statuses = dict(statuses)
+            self.configured = statuses.pop("__configured__") or {}
         self.infos, self.statuses = infos, statuses
         selected = self.selected_id()
         self.table.setRowCount(0)
@@ -562,6 +613,8 @@ class MainWindow(QMainWindow):
             conn = uri.split("://", 1)[1] if "://" in uri else uri
             text, color = self._status_text(statuses.get(pid))
             star = "★ " if pid == self.cfg.default_printer else ""
+            if pid in self.configured:
+                star += "🌐 " if "tcp://" in uri or "http://" in uri else ""
             vals = [star + pid, info.get("manufacturer", ""), info.get("model", ""),
                     spec.driver if spec else uri.split("://")[0], conn, info.get("serialNumber", ""),
                     info.get("fiscalMemorySerialNumber", ""), text]
@@ -583,9 +636,111 @@ class MainWindow(QMainWindow):
             "<b>Не са открити касови апарати.</b><br><br>Свържете апарата (USB/COM/LAN) и го включете. "
             "ErpNet.FP ги търси автоматично (мрежовите SIS апарати се добавят ръчно в appsettings.json).")
         self.empty.setText(self.empty_base)
+        self._render_net_found()
         self._fill_printer_combo()
         self.show_details()
         self.refresh_ports()
+
+    # ------------------------------------------------------------- мрежа
+    def scan_network(self) -> None:
+        if self.scanning:
+            return
+        try:
+            targets = netscan.parse_targets(self.cfg.net_ranges or " ".join(netscan.default_networks()))
+        except ValueError as e:
+            self.net_status.setText(f"Невалиден обхват: {e}")
+            return
+        if not targets:
+            self.net_status.setText("Няма локална мрежа за търсене")
+            return
+        self.scanning = True
+        self.b_scan.setEnabled(False)
+        self.net_status.setText(f"Търсене в мрежата… (0/{len(targets) * len(netscan.FISCAL_PORTS)})")
+        log.info("Търсене на мрежови апарати в %s", self.cfg.net_ranges or ", ".join(netscan.default_networks()))
+
+        def work():
+            try:
+                found = netscan.scan(targets, progress=lambda d, t: self.bridge.scan_progress.emit(d, t))
+                self.bridge.scan_done.emit(found, "")
+            except Exception as e:
+                self.bridge.scan_done.emit([], str(e))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_scan_done(self, found: list, err: str) -> None:
+        self.scanning = False
+        self.scanned_once = True
+        self.b_scan.setEnabled(True)
+        if err:
+            self.net_status.setText(f"Грешка при търсене: {err}")
+            log.error("Търсене в мрежата: %s", err)
+            return
+        self.net_found = found
+        self._render_net_found()
+        new = [f for f in found if not f.configured_as and not f.looks_like_office_printer
+               and f.address not in self.net_seen]
+        self.net_seen |= {f.address for f in found}
+        if new:
+            names = ", ".join(f.address for f in new[:3])
+            log.info("Нови мрежови адреси с отворен порт на касов апарат: %s", names)
+            self.notify("Намерен мрежов касов апарат?",
+                        f"{names} – добавете го от „Касови апарати“ → „Намерени в мрежата“.")
+
+    def _render_net_found(self) -> None:
+        if not hasattr(self, "net_table"):
+            return
+        netscan.mark_configured(self.net_found, self.configured, self.infos)
+        pending = [f for f in self.net_found if not f.configured_as]
+        t = self.net_table
+        t.setRowCount(0)
+        for f in pending:
+            r = t.rowCount()
+            t.insertRow(r)
+            name = " · ".join(x for x in (f.hostname, f.mac) if x)
+            for c, val in enumerate([f.address, f.kind, name, f.note]):
+                it = QTableWidgetItem(val)
+                if c == 3 and f.looks_like_office_printer:
+                    it.setForeground(QBrush(QColor(AMBER)))
+                t.setItem(r, c, it)
+            b = QPushButton("Добави…")
+            b.clicked.connect(lambda _=False, ff=f: self.add_network_printer(ff.ip, ff.port, ff.note))
+            t.setCellWidget(r, 4, b)
+        added = len(self.net_found) - len(pending)
+        t.setVisible(bool(pending))
+        if not self.scanning:
+            if self.net_found:
+                self.net_status.setText(f"В мрежата: {len(self.net_found)} адреса с порт 9100/5063, "
+                                        f"{added} вече добавени, {len(pending)} чакат")
+            elif self.scanned_once:
+                self.net_status.setText("В мрежата няма адреси с порт 9100/5063")
+
+    def add_network_printer(self, ip: str = "", port: int = 9100, note: str = "") -> None:
+        dlg = AddNetworkPrinterDialog(self, self.cfg.erpnet_url, ip, port, note)
+        dlg.exec()
+        if dlg.result_ok:
+            log.info(dlg.message)
+            self.refresh_devices()
+
+    def remove_printer(self) -> None:
+        pid = self.selected_id()
+        if not pid or pid not in self.configured:
+            return
+        if QMessageBox.question(self, APP_TITLE, f"Да се премахне ли {pid} от ErpNet.FP?\n"
+                                f"({self.configured[pid].get('uri')})") != QMessageBox.Yes:
+            return
+        url = self.cfg.erpnet_url
+
+        def work():
+            ok, msg = netscan.remove_from_erpnet(url, pid)
+            self.bridge.remove_done.emit(ok, msg)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_remove_done(self, ok: bool, msg: str) -> None:
+        (log.info if ok else log.error)(msg)
+        if not ok:
+            QMessageBox.warning(self, APP_TITLE, msg)
+        self.refresh_devices()
 
     def refresh_ports(self) -> None:
         uris = {pid: i.get("uri", "") for pid, i in self.infos.items()}
@@ -655,6 +810,7 @@ class MainWindow(QMainWindow):
         on = self.selected_id() is not None
         for b in (self.b_status, self.b_x, self.b_default):
             b.setEnabled(on)
+        self.b_remove.setEnabled(on and self.selected_id() in getattr(self, "configured", {}))
 
     def show_details(self) -> None:
         self._update_buttons()
@@ -755,11 +911,17 @@ class MainWindow(QMainWindow):
             agent_id=self.e_agent.text().strip(), erpnet_url=self.e_erp.text().strip().rstrip("/"),
             default_printer=self.c_printer.currentText().strip().lower(),
             autostart_agent=self.k_agent.isChecked(), start_minimized=self.k_min.isChecked(),
-            status_refresh_sec=self.s_refresh.value())
+            status_refresh_sec=self.s_refresh.value(),
+            net_autoscan=self.k_scan.isChecked(), net_ranges=self.e_ranges.text().strip())
 
     def save_settings(self) -> None:
         new = self.form_config()
         errs = new.validate()
+        if new.net_ranges:
+            try:
+                netscan.parse_targets(new.net_ranges)
+            except ValueError as e:
+                errs.append(f"Мрежи за търсене: {e}")
         if errs:
             QMessageBox.warning(self, APP_TITLE, "• " + "\n• ".join(errs))
             return

@@ -46,11 +46,11 @@ RUNTIME_LIMITS = {"bg.dy.isl": (36, 42), "bg.in.isl": (36, 42)}
 
 
 class VirtualPrinter:
-    def __init__(self, n: int, driver: str):
+    def __init__(self, n: int, driver: str, pid: Optional[str] = None, uri: Optional[str] = None):
         spec = DRIVERS[driver]
         prefix = spec.serial_prefixes[0] if spec.serial_prefixes else "SI"
         self.serial = f"{prefix}{n:06d}"
-        self.id = self.serial.lower()
+        self.id = pid or self.serial.lower()
         self.spec = spec
         model = SAMPLE_MODEL[driver]
         item_max, comment_max = RUNTIME_LIMITS.get(driver, (spec.item_text_max, spec.comment_text_max))
@@ -58,7 +58,7 @@ class VirtualPrinter:
             comment_max = spec.model_columns[model] - 2
         transport = spec.transports[0]
         self.info: dict[str, Any] = {
-            "uri": f"{driver}.{transport}://{'192.168.1.%d:4999' % (50 + n) if transport != 'com' else 'COM%d' % n}",
+            "uri": uri or f"{driver}.{transport}://{'192.168.1.%d:4999' % (50 + n) if transport != 'com' else 'COM%d' % n}",
             "serialNumber": self.serial,
             "fiscalMemorySerialNumber": f"0{n:07d}",
             "manufacturer": spec.manufacturer,
@@ -86,9 +86,42 @@ class VirtualPrinter:
 
 
 PRINTERS: dict[str, VirtualPrinter] = {}
-for i, drv in enumerate(DRIVERS, 1):
+AUTO_COUNT = int(os.getenv("MOCK_AUTO_PRINTERS", str(len(DRIVERS))))   # 0 = без COM апарати
+for i, drv in enumerate(list(DRIVERS)[:AUTO_COUNT], 1):
     p = VirtualPrinter(i, drv)
     PRINTERS[p.id] = p
+AUTO_IDS = set(PRINTERS)
+
+# Мрежови „апарати“: адрес → драйвер ("office" = обикновен принтер на 9100 + IPP 631)
+NET_DEVICES: dict[str, str] = dict(
+    x.split("=", 1) for x in os.getenv(
+        "MOCK_NET", "127.0.0.5:9100=bg.dt.x.isl,127.0.0.6:9100=bg.zk.v2.zfp,"
+                    "127.0.0.7:5063=bg.sis.json,127.0.0.9:9100=office").split(",") if "=" in x)
+CONFIGURED: dict[str, dict] = {}          # ръчно добавени: id → {"uri": ...}
+OFFICE_GARBAGE: list[str] = []            # „отпечатани боклуци“ на офис принтера при грешна проба
+_net_counter = [100]
+
+
+async def _start_net_listeners():
+    async def handler(r, w):
+        try:
+            await asyncio.wait_for(r.read(64), 0.5)
+        except Exception:
+            pass
+        w.close()
+    for addr, drv in NET_DEVICES.items():
+        host, port = addr.rsplit(":", 1)
+        ports = [int(port)] + ([631] if drv == "office" else [])
+        for prt in ports:
+            try:
+                await asyncio.start_server(handler, host, prt)
+            except OSError as e:
+                print(f"[mock] не мога да слушам на {host}:{prt}: {e}")
+
+
+@app.on_event("startup")
+async def _startup():
+    await _start_net_listeners()
 
 
 def msg(t: str, code: Optional[str] = None, text: str = "") -> dict:
@@ -323,6 +356,57 @@ async def set_datetime(pid: str, body: dict = Body(default={})):
 async def reset(pid: str):
     p = get_printer(pid)
     return await run(p, lambda: {})
+
+
+# --------------------------- /service (конфигурация) ---------------------------
+@app.get("/service/printers")
+def service_printers():
+    return CONFIGURED
+
+
+@app.post("/service/printers/configure")
+def service_configure(body: dict = Body(...)):
+    pid, uri = (body.get("id") or body.get("Id") or ""), (body.get("uri") or body.get("Uri") or "")
+    if not pid or not uri:
+        raise HTTPException(423)
+    if pid in CONFIGURED:                      # ErpNet.FP: Dictionary.Add → изключение
+        raise HTTPException(500, "An item with the same key has already been added")
+    CONFIGURED[pid] = {"uri": uri}
+    return {}
+
+
+@app.post("/service/printers/delete")
+def service_delete(body: dict = Body(...)):
+    pid = body.get("id") or body.get("Id") or ""
+    if CONFIGURED.pop(pid, None) is None:
+        raise HTTPException(423)
+    return {}
+
+
+@app.get("/service/detect")
+async def service_detect():
+    await asyncio.sleep(0.3)
+    for pid in [k for k in PRINTERS if k not in AUTO_IDS]:
+        PRINTERS.pop(pid)
+    for pid, cfg in CONFIGURED.items():
+        uri = cfg["uri"]
+        scheme, rest = uri.split("://", 1)
+        driver = scheme.rsplit(".", 1)[0]
+        dev = NET_DEVICES.get(rest)
+        if dev == "office":
+            OFFICE_GARBAGE.append(driver)
+            print(f"[mock] ОФИС ПРИНТЕР {rest} отпечата боклук от проба с {driver}", flush=True)
+            continue
+        if dev == driver and driver in DRIVERS:
+            _net_counter[0] += 1
+            PRINTERS[pid] = VirtualPrinter(_net_counter[0], driver, pid=pid, uri=uri)
+            print(f"[mock] мрежов апарат {pid} = {uri} OK", flush=True)
+    return {}
+
+
+@app.get("/_sim/office_garbage")
+def sim_garbage():
+    return OFFICE_GARBAGE
 
 
 # --------------------------- управление на симулатора -----------------------
