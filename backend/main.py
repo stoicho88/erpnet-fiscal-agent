@@ -9,8 +9,10 @@ POS бекенд (FastAPI).
   GET  /                            → тестова страница (static/index.html)
   GET  /tables                      → визуални маси: светват при натиснат бутон (static/tables.html)
   WS   /ws/ui                       → събития към ERP екраните (table_button, table_ack)
-  GET  /api/tables                  → текущо състояние на масите
-  POST /api/tables/{table}/ack      → сервитьорът е видял повикването
+  GET  /api/tables                  → активни повиквания
+  POST /api/tables/{table_id}/ack   → сервитьорът е видял повикването
+  GET  /api/pos/tables              → масите в „базата“ на POS (с обвързаните бутони)
+  PUT  /api/pos/tables              → нов списък с маси → разпраща се към агентите
 
 Стартиране:  uvicorn backend.main:app --reload --port 8000   (от папката pos-fiscal)
 """
@@ -123,8 +125,51 @@ hub = AgentHub()
 # ---------------------------------------------------------------------------
 # 3) Бутони на масите → ERP екрани
 # ---------------------------------------------------------------------------
+class PosDB:
+    """Демо „база“ на POS: маси + обвързани бутони (в истинския POS това е таблица в БД)."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        if path.exists():
+            self.tables = json.loads(path.read_text("utf-8"))
+        else:
+            self.tables = [{"id": f"t{i}", "name": str(i), "area": "Зала", "buttons": {}} for i in range(1, 9)] + \
+                          [{"id": f"tr{i}", "name": f"Т{i}", "area": "Тераса", "buttons": {}} for i in range(1, 5)]
+            self.save()
+
+    def save(self) -> None:
+        self.path.write_text(json.dumps(self.tables, ensure_ascii=False, indent=2), "utf-8")
+
+    def get(self, tid: str) -> Optional[dict]:
+        return next((t for t in self.tables if t["id"] == tid), None)
+
+    def bind(self, ev: dict) -> tuple[bool, str]:
+        t = self.get(str(ev.get("tableId")))
+        action, code = ev.get("action"), (ev.get("buttonId") or "").upper()
+        if not t:
+            return False, f"няма маса с id {ev.get('tableId')}"
+        if action not in ("call", "bill", "cancel"):
+            return False, f"непознато действие {action}"
+        if ev.get("op") == "assign":
+            for other in self.tables:                  # един бутон – едно място
+                for a, c in list(other["buttons"].items()):
+                    if c == code:
+                        other["buttons"].pop(a)
+            t["buttons"][action] = code
+        elif ev.get("op") == "unassign":
+            if t["buttons"].get(action) == code or not code:
+                t["buttons"].pop(action, None)
+        else:
+            return False, f"непозната операция {ev.get('op')}"
+        self.save()
+        return True, ""
+
+
+pos_db = PosDB(ROOT / "pos_db.json")
+
+
 class TableBoard:
-    """Последно състояние за всяка маса + WebSocket клиенти (екрани на сервитьорите)."""
+    """Активни повиквания по id на маса + WebSocket клиенти (екрани на сервитьорите)."""
 
     def __init__(self):
         self.state: dict[str, dict] = {}
@@ -139,22 +184,46 @@ class TableBoard:
                 self.ui.discard(ws)
 
     async def button(self, agent_id: str, ev: dict) -> None:
-        table, action = str(ev.get("table")), ev.get("action")
+        tid, action = str(ev.get("tableId") or ev.get("table")), ev.get("action")
         if action == "cancel":
-            self.state.pop(table, None)
+            self.state.pop(tid, None)
         else:
-            self.state[table] = {"table": table, "action": action, "actionLabel": ev.get("actionLabel"),
-                                 "buttonId": ev.get("buttonId"), "ts": ev.get("ts"), "agentId": agent_id}
-        log.info("Маса %s: %s (бутон %s, агент %s)", table, ev.get("actionLabel"), ev.get("buttonId"), agent_id)
+            self.state[tid] = {"tableId": tid, "table": ev.get("table"), "action": action,
+                               "actionLabel": ev.get("actionLabel"), "buttonId": ev.get("buttonId"),
+                               "ts": ev.get("ts"), "agentId": agent_id}
+        log.info("Маса %s: %s (бутон %s, агент %s)", ev.get("table"), ev.get("actionLabel"), ev.get("buttonId"), agent_id)
         await self.broadcast({**{k: v for k, v in ev.items() if k not in ("type", "event")},
-                              "type": "table_button", "agentId": agent_id})
+                              "tableId": tid, "type": "table_button", "agentId": agent_id})
 
-    async def ack(self, table: str) -> None:
-        self.state.pop(table, None)
-        await self.broadcast({"type": "table_ack", "table": table})
+    async def ack(self, tid: str) -> None:
+        self.state.pop(tid, None)
+        await self.broadcast({"type": "table_ack", "tableId": tid})
 
 
 board = TableBoard()
+
+
+async def push_tables() -> None:
+    """Промяна в масите/бутоните → към всички агенти и екрани."""
+    msg = json.dumps({"type": "tables", "tables": pos_db.tables}, ensure_ascii=False)
+    for a in list(hub.agents.values()):
+        try:
+            async with a.send_lock:
+                await a.ws.send_text(msg)
+        except Exception:
+            pass
+    await board.broadcast({"type": "tables", "tables": pos_db.tables})
+
+
+async def on_binding(conn: "AgentConn", ev: dict) -> None:
+    ok, err = pos_db.bind(ev)
+    log.info("Обвързване от %s: %s маса %s / %s = %s → %s", conn.agent_id, ev.get("op"), ev.get("table"),
+             ev.get("action"), ev.get("buttonId"), "OK" if ok else err)
+    async with conn.send_lock:
+        await conn.ws.send_text(json.dumps({"type": "event_ack", "id": ev.get("id"), "ok": ok,
+                                            "error": err or None}, ensure_ascii=False))
+    if ok:
+        await push_tables()
 
 
 @app.websocket("/ws/ui")
@@ -162,7 +231,8 @@ async def ws_ui(ws: WebSocket):
     await ws.accept()
     board.ui.add(ws)
     try:
-        await ws.send_text(json.dumps({"type": "snapshot", "tables": list(board.state.values())}, ensure_ascii=False))
+        await ws.send_text(json.dumps({"type": "snapshot", "tables": pos_db.tables,
+                                       "active": list(board.state.values())}, ensure_ascii=False))
         while True:
             await ws.receive_text()
     except (WebSocketDisconnect, RuntimeError):
@@ -176,10 +246,30 @@ def tables_state():
     return list(board.state.values())
 
 
-@app.post("/api/tables/{table}/ack")
-async def table_ack(table: str):
-    await board.ack(table)
+@app.post("/api/tables/{table_id}/ack")
+async def table_ack(table_id: str):
+    await board.ack(table_id)
     return {"ok": True}
+
+
+@app.get("/api/pos/tables")
+def pos_tables():
+    return pos_db.tables
+
+
+class PosTable(BaseModel):
+    id: str
+    name: str
+    area: str = ""
+
+
+@app.put("/api/pos/tables")
+async def pos_tables_replace(tables: list[PosTable]):
+    old = {t["id"]: t.get("buttons", {}) for t in pos_db.tables}
+    pos_db.tables = [{**t.model_dump(), "buttons": old.get(t.id, {})} for t in tables]
+    pos_db.save()
+    await push_tables()
+    return pos_db.tables
 
 
 @app.get("/tables")
@@ -209,6 +299,11 @@ async def ws_agent(ws: WebSocket, token: str = Query(""), agent_id: str = Query(
                          [f"{p['id']} {p['manufacturer']} {p['model']}" for p in msg.get("printers", [])])
             elif t == "event" and msg.get("event") == "table_button":
                 await board.button(agent_id, msg)
+            elif t == "event" and msg.get("event") == "button_binding":
+                await on_binding(conn, msg)
+            elif t == "get_tables":
+                async with conn.send_lock:
+                    await ws.send_text(json.dumps({"type": "tables", "tables": pos_db.tables}, ensure_ascii=False))
             elif t == "result":
                 fut = conn.pending.get(msg.get("id"))
                 if fut and not fut.done():

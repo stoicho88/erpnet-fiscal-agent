@@ -41,14 +41,20 @@ NO_PROXY = _no_proxy_kwargs()
 # Обвързване бутон → маса
 # ---------------------------------------------------------------------------
 class ButtonMap:
-    """{"tables": {"12": {"call": "A10011", "bill": "A10012", "cancel": "A10014"}}}"""
+    """Масите идват от POS (id, име, зона); бутоните се обвързват по id на масата.
+    Файлът е локален кеш, за да работи и когато POS временно не е достъпен.
+    {"tables": {"t12": {"call": "A10011", ...}}, "names": {"t12": "12"}, "areas": {"t12": "Зала"}}"""
 
     def __init__(self, path: Path):
         self.path = path
         self.tables: dict[str, dict[str, str]] = {}
+        self.names: dict[str, str] = {}
+        self.areas: dict[str, str] = {}
+        self.from_pos = False
         if path.exists():
             try:
-                self.tables = json.loads(path.read_text("utf-8")).get("tables", {})
+                d = json.loads(path.read_text("utf-8"))
+                self.tables, self.names, self.areas = d.get("tables", {}), d.get("names", {}), d.get("areas", {})
             except ValueError:
                 log.error("Повреден %s – започвам с празен списък", path)
         self._lock = threading.Lock()
@@ -56,51 +62,64 @@ class ButtonMap:
     def save(self) -> None:
         with self._lock:
             tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"tables": self.tables}, ensure_ascii=False, indent=2), "utf-8")
+            tmp.write_text(json.dumps({"tables": self.tables, "names": self.names, "areas": self.areas},
+                                      ensure_ascii=False, indent=2), "utf-8")
             tmp.replace(self.path)
+
+    def name(self, tid: str) -> str:
+        return self.names.get(tid, tid)
 
     def lookup(self, code: str) -> Optional[tuple[str, str]]:
         code = code.upper()
-        for table, acts in self.tables.items():
+        for tid, acts in self.tables.items():
             for action, c in acts.items():
                 if c and c.upper() == code:
-                    return table, action
+                    return tid, action
         return None
 
-    def assign(self, table: str, action: str, code: str) -> Optional[tuple[str, str]]:
+    def assign(self, tid: str, action: str, code: str) -> Optional[tuple[str, str]]:
         """Записва кода; ако е бил на друго място – маха го оттам и връща старото място."""
         if action not in ACTIONS:
             raise ValueError(action)
         code = code.upper()
         old = self.lookup(code)
-        if old and old != (table, action):
+        if old and old != (tid, action):
             self.tables[old[0]].pop(old[1], None)
-        self.tables.setdefault(table, {})[action] = code
+        self.tables.setdefault(tid, {})[action] = code
         self.save()
-        return old if old != (table, action) else None
+        return old if old != (tid, action) else None
 
-    def unassign(self, table: str, action: str) -> None:
-        self.tables.get(table, {}).pop(action, None)
+    def unassign(self, tid: str, action: str) -> Optional[str]:
+        code = self.tables.get(tid, {}).pop(action, None)
         self.save()
+        return code
 
-    def add_table(self, table: str) -> None:
-        self.tables.setdefault(table, {})
-        self.save()
-
-    def remove_table(self, table: str) -> None:
-        self.tables.pop(table, None)
-        self.save()
-
-    def rename_table(self, old: str, new: str) -> None:
-        if new in self.tables and new != old:
-            raise ValueError(f"Маса „{new}“ вече съществува")
-        self.tables = {(new if k == old else k): v for k, v in self.tables.items()}
+    def set_pos_tables(self, tables: list[dict]) -> None:
+        """Списъкът от POS е истината: маси, които ги няма, отпадат; ако POS праща "buttons",
+        те заменят локалните (POS пази обвързванията в своята база)."""
+        names, areas, bindings = {}, {}, {}
+        for t in tables:
+            tid = str(t.get("id", t.get("name", "")))
+            if not tid:
+                continue
+            names[tid] = str(t.get("name", tid))
+            areas[tid] = str(t.get("area") or "")
+            if isinstance(t.get("buttons"), dict):
+                bindings[tid] = {a: str(c).upper() for a, c in t["buttons"].items() if a in ACTIONS and c}
+            else:
+                bindings[tid] = self.tables.get(tid, {})
+        self.names, self.areas, self.tables = names, areas, bindings
+        self.from_pos = True
         self.save()
 
     def sorted_tables(self) -> list[str]:
-        def key(t):
-            return (0, int(t), "") if t.isdigit() else (1, 0, t.lower())
-        return sorted(self.tables, key=key)
+        import re
+
+        def key(tid):
+            n = self.name(tid)
+            m = re.match(r"\D*?(\d+)", n)                 # „3 VIP“ → 3, „Т12“ → 12
+            return (self.areas.get(tid, ""), int(m.group(1)) if m else 10 ** 9, n.lower())
+        return sorted(self.names or self.tables, key=key)
 
 
 # ---------------------------------------------------------------------------
@@ -341,7 +360,8 @@ class ButtonsHub:
         evt = {
             "code": code, "receiverId": r.id, "receiverName": r.name, "ts": msg.get("ts", time.time()),
             "protocol": msg.get("protocol"), "pulse": msg.get("pulse"),
-            "table": hit[0] if hit else None, "action": hit[1] if hit else None,
+            "tableId": hit[0] if hit else None, "table": self.map.name(hit[0]) if hit else None,
+            "action": hit[1] if hit else None,
             "actionLabel": ACTIONS.get(hit[1]) if hit else None,
         }
         self.on_press(evt)
@@ -352,7 +372,17 @@ class ButtonsHub:
 
 
 def pos_event(evt: dict) -> dict:
-    """Съобщението, което агентът праща към POS по WebSocket."""
-    return {"type": "event", "event": "table_button", "table": evt["table"], "action": evt["action"],
-            "actionLabel": evt.get("actionLabel"), "buttonId": evt["code"],
+    """Натиснат бутон → POS."""
+    return {"type": "event", "event": "table_button", "tableId": evt["tableId"], "table": evt["table"],
+            "action": evt["action"], "actionLabel": evt.get("actionLabel"), "buttonId": evt["code"],
             "receiverId": evt["receiverId"], "ts": evt["ts"]}
+
+
+def binding_event(op: str, tid: str, name: str, action: str, code: Optional[str],
+                  previous: Optional[tuple[str, str]] = None) -> dict:
+    """Обвързване/изчистване на бутон → POS (записва се в базата му, потвърждава с event_ack)."""
+    ev = {"type": "event", "event": "button_binding", "op": op, "tableId": tid, "table": name,
+          "action": action, "actionLabel": ACTIONS[action], "buttonId": code, "ts": time.time()}
+    if previous:
+        ev["previous"] = {"tableId": previous[0], "action": previous[1]}
+    return ev

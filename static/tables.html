@@ -32,6 +32,9 @@
   .ev { font-size:13px; padding:6px 0; border-bottom:1px solid #f2f4f7; display:flex; gap:8px; }
   .ev b { min-width:54px; } .ev .tm { color:#98a2b3; margin-left:auto; }
   .empty { color:#98a2b3; grid-column:1/-1; padding:40px; text-align:center; }
+  .area { grid-column:1/-1; font-size:13px; font-weight:700; color:#475467; text-transform:uppercase;
+          letter-spacing:.04em; margin-top:6px; }
+  .table .btns { font-size:11px; color:#98a2b3; }
   #sound { font:inherit; font-size:13px; padding:5px 10px; border-radius:6px; border:1px solid var(--b); background:#fff; cursor:pointer; }
   @media (max-width:800px) { main { grid-template-columns:1fr; } }
 </style>
@@ -45,11 +48,12 @@
     <span><i style="background:var(--bill)"></i>Сметка</span><span>Клик върху маса = видяно</span></div>
 </header>
 <main>
-  <div id="grid"><div class="empty">Масите се появяват тук при първото натискане на бутон.</div></div>
+  <div id="grid"><div class="empty">Зареждане на масите от POS…</div></div>
   <aside><h2>Последни събития</h2><div id="events"></div></aside>
 </main>
 <script>
-const tables = new Map();   // table → {action, actionLabel, ts}
+let posTables = [];          // [{id, name, area, buttons}] от POS
+const active = new Map();    // tableId → {action, actionLabel, ts}
 let audio = null;
 
 function beep(freq) {
@@ -67,24 +71,29 @@ function ago(ts) {
   const s = Math.max(0, Math.round(Date.now() / 1000 - ts));
   return s < 60 ? `преди ${s} сек` : `преди ${Math.floor(s / 60)} мин`;
 }
-function sortKey(t) { return isNaN(t) ? [1, t] : [0, +t]; }
+function nameOf(id) { return (posTables.find(t => t.id === id) || {}).name || id; }
 
 function render() {
   const grid = document.getElementById("grid");
-  if (!tables.size) return;
-  const keys = [...tables.keys()].sort((a, b) => {
-    const [x, y] = [sortKey(a), sortKey(b)]; return x[0] - y[0] || (x[1] > y[1] ? 1 : x[1] < y[1] ? -1 : 0);
-  });
   grid.innerHTML = "";
-  for (const k of keys) {
-    const s = tables.get(k);
+  if (!posTables.length) { grid.innerHTML = '<div class="empty">Няма маси в POS.</div>'; return; }
+  let area = null;
+  for (const t of posTables) {
+    if ((t.area || "") !== area) {
+      area = t.area || "";
+      if (area) { const h = document.createElement("div"); h.className = "area"; h.textContent = area; grid.appendChild(h); }
+    }
+    const s = active.get(t.id) || {};
+    const nb = Object.keys(t.buttons || {}).length;
     const el = document.createElement("div");
     el.className = "table " + (s.action || "");
     el.innerHTML = `<div class="n"></div><div class="a"></div><div class="t"></div>`;
-    el.querySelector(".n").textContent = k;
-    el.querySelector(".a").textContent = s.action ? s.actionLabel : "свободна";
-    el.querySelector(".t").textContent = s.action ? ago(s.ts) : "";
-    el.onclick = () => s.action && fetch(`/api/tables/${encodeURIComponent(k)}/ack`, { method: "POST" });
+    el.querySelector(".n").textContent = t.name;
+    el.querySelector(".a").textContent = s.action ? s.actionLabel : "";
+    const tl = el.querySelector(".t");
+    if (s.action) tl.textContent = ago(s.ts);
+    else { tl.textContent = nb === 3 ? "бутони: 3/3" : `бутони: ${nb}/3`; tl.className = "t btns"; }
+    el.onclick = () => s.action && fetch(`/api/tables/${encodeURIComponent(t.id)}/ack`, { method: "POST" });
     grid.appendChild(el);
   }
 }
@@ -108,15 +117,19 @@ function connect() {
   ws.onmessage = (m) => {
     const msg = JSON.parse(m.data);
     if (msg.type === "snapshot") {
-      for (const s of msg.tables) tables.set(String(s.table), s);
+      posTables = msg.tables || [];
+      active.clear();
+      for (const s of msg.active || []) active.set(String(s.tableId), s);
+    } else if (msg.type === "tables") {
+      posTables = msg.tables || [];
     } else if (msg.type === "table_button") {
-      const t = String(msg.table);
-      tables.set(t, msg.action === "cancel" ? { action: null } : msg);
-      addEvent(`Маса ${t} – ${msg.actionLabel}`, msg.ts);
+      const id = String(msg.tableId);
+      if (msg.action === "cancel") active.delete(id); else active.set(id, msg);
+      addEvent(`Маса ${msg.table || nameOf(id)} – ${msg.actionLabel}`, msg.ts);
       if (msg.action === "call") beep(880); else if (msg.action === "bill") beep(660);
     } else if (msg.type === "table_ack") {
-      tables.set(String(msg.table), { action: null });
-      addEvent(`Маса ${msg.table} – видяно`, Date.now() / 1000);
+      active.delete(String(msg.tableId));
+      addEvent(`Маса ${nameOf(String(msg.tableId))} – видяно`, Date.now() / 1000);
     }
     render();
   };

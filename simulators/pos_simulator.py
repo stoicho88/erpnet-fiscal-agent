@@ -44,6 +44,8 @@ class PosSimulator:
         self.unp = UnpGenerator(Path("pos_sim_unp.json"))
         self.connected = asyncio.Event()
         self.last_unp: dict | None = None
+        # маси на симулирания POS (в истинския – от базата)
+        self.tables = [{"id": f"t{i}", "name": str(i), "area": "Зала", "buttons": {}} for i in range(1, 7)]
 
     # ---------------------------------------------------------------- server
     async def handler(self, ws: ServerConnection) -> None:
@@ -60,6 +62,20 @@ class PosSimulator:
                     self.hello = msg
                     self.connected.set()
                     self.print_hello()
+                elif msg["type"] == "get_tables":
+                    await ws.send(json.dumps({"type": "tables", "tables": self.tables}, ensure_ascii=False))
+                elif msg["type"] == "event" and msg.get("event") == "button_binding":
+                    t = next((x for x in self.tables if x["id"] == msg.get("tableId")), None)
+                    if t is not None:
+                        if msg["op"] == "assign":
+                            for x in self.tables:
+                                x["buttons"] = {a: c for a, c in x["buttons"].items() if c != msg["buttonId"]}
+                            t["buttons"][msg["action"]] = msg["buttonId"]
+                        else:
+                            t["buttons"].pop(msg["action"], None)
+                    print(f"\n💾 Обвързване: {msg['op']} маса {msg.get('table')} / {msg.get('actionLabel')} = {msg.get('buttonId')}")
+                    await ws.send(json.dumps({"type": "event_ack", "id": msg.get("id"), "ok": t is not None,
+                                              "error": None if t else "няма такава маса"}))
                 elif msg["type"] == "event" and msg.get("event") == "table_button":
                     print(f"\n{C['b']}🔔 Маса {msg['table']} – {msg['actionLabel']}{C['x']} (бутон {msg['buttonId']})")
                 elif msg["type"] == "result":

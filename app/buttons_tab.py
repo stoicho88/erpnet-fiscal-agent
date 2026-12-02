@@ -12,7 +12,9 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QDialogBut
                                QHBoxLayout, QHeaderView, QInputDialog, QLabel, QMessageBox, QPushButton,
                                QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
-from app.tablebuttons import ACTION_ORDER, ACTIONS, ButtonMap, ButtonsHub, pos_event
+import uuid
+
+from app.tablebuttons import ACTION_ORDER, ACTIONS, ButtonMap, ButtonsHub, binding_event, pos_event
 
 log = logging.getLogger("buttons")
 GREEN, RED, AMBER, BLUE, GREY = "#12b76a", "#f04438", "#f79009", "#1570ef", "#98a2b3"
@@ -35,22 +37,36 @@ def _style(t: QTableWidget) -> None:
     hh.setStretchLastSection(True)
 
 
-class AssignDialog(QDialog):
-    def __init__(self, parent, code: str, tables: list[str], table: str = "", action: str = "call"):
+class TableDialog(QDialog):
+    """Избор на маса от списъка на POS (и по желание действие)."""
+
+    def __init__(self, parent, title: str, bmap: ButtonMap, code: Optional[str] = None,
+                 tid: str = "", action: Optional[str] = "call"):
         super().__init__(parent)
-        self.setWindowTitle(f"Обвържи бутон {code}")
+        self.setWindowTitle(title)
         f = QFormLayout(self)
         self.c_table = QComboBox()
-        self.c_table.setEditable(True)
-        self.c_table.addItems(tables)
-        self.c_table.setCurrentText(table)
+        for t in bmap.sorted_tables():
+            area = bmap.areas.get(t, "")
+            free = 3 - len(bmap.tables.get(t, {}))
+            label = (f"{area} · " if area else "") + bmap.name(t) + ("" if free == 0 else f"   ({free} без бутон)")
+            self.c_table.addItem(label, t)
+        if tid:
+            self.c_table.setCurrentIndex(max(0, self.c_table.findData(tid)))
+        elif self.c_table.count():                       # първата маса без пълен комплект бутони
+            for i in range(self.c_table.count()):
+                if len(bmap.tables.get(self.c_table.itemData(i), {})) < 3:
+                    self.c_table.setCurrentIndex(i)
+                    break
         self.c_action = QComboBox()
         for a in ACTION_ORDER:
             self.c_action.addItem(ACTIONS[a], a)
-        self.c_action.setCurrentIndex(ACTION_ORDER.index(action))
-        f.addRow("Бутон:", QLabel(f"<b>{code}</b>"))
-        f.addRow("Маса:", self.c_table)
-        f.addRow("Действие:", self.c_action)
+        if code:
+            f.addRow("Бутон:", QLabel(f"<b>{code}</b>"))
+        f.addRow("Маса (от POS):", self.c_table)
+        if action:
+            self.c_action.setCurrentIndex(ACTION_ORDER.index(action))
+            f.addRow("Действие:", self.c_action)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
@@ -58,14 +74,17 @@ class AssignDialog(QDialog):
 
 
 class ButtonsTab(QWidget):
-    """send_to_pos(event) – праща към POS през агента; notify(title, text) – tray известие."""
+    """send_to_pos(event, durable) – праща към POS през агента; request_tables() – иска масите от POS."""
 
-    def __init__(self, button_map: ButtonMap, key: str, send_to_pos: Callable[[dict], bool],
-                 notify: Callable[[str, str], None]):
+    def __init__(self, button_map: ButtonMap, key: str, send_to_pos: Callable[..., bool],
+                 request_tables: Callable[[], None], notify: Callable[[str, str], None]):
         super().__init__()
         self.map = button_map
         self.send_to_pos = send_to_pos
+        self.request_tables = request_tables
         self.notify = notify
+        self.sync: dict[tuple[str, str], tuple[str, str]] = {}   # (маса, действие) → (pending/error, event id/текст)
+        self.pending_ids: dict[str, tuple[str, str]] = {}
         self.sig = _Sig()
         self.sig.receivers.connect(self.on_receivers)
         self.sig.press.connect(self.on_press)
@@ -127,27 +146,29 @@ class ButtonsTab(QWidget):
         lv = QVBoxLayout(left)
         lv.setContentsMargins(0, 0, 0, 0)
         tb = QHBoxLayout()
-        b_wiz = QPushButton("+  Добави маса")
-        b_wiz.setToolTip("Въвеждате номер на масата и натискате трите ѝ бутона един след друг")
-        b_wiz.clicked.connect(self.wizard)
+        self.b_wiz = QPushButton("+  Обвържи маса")
+        self.b_wiz.setToolTip("Избирате маса от POS и натискате трите ѝ бутона един след друг")
+        self.b_wiz.clicked.connect(self.wizard)
+        b_sync = QPushButton("⟳  Масите от POS")
+        b_sync.clicked.connect(self.request_tables)
         self.b_learn = QPushButton("Научи избрания бутон")
         self.b_learn.clicked.connect(self.learn_selected)
         self.b_clear = QPushButton("Изчисти")
         self.b_clear.clicked.connect(self.clear_selected)
-        b_ren = QPushButton("Преименувай")
-        b_ren.clicked.connect(self.rename_table)
-        b_del = QPushButton("Изтрий маса")
-        b_del.clicked.connect(self.delete_table)
-        for b in (b_wiz, self.b_learn, self.b_clear, b_ren, b_del):
+        for b in (self.b_wiz, self.b_learn, self.b_clear, b_sync):
             tb.addWidget(b)
         tb.addStretch()
         lv.addLayout(tb)
-        self.tbl = QTableWidget(0, 5)
-        self.tbl.setHorizontalHeaderLabels(["Маса", "Сервитьор", "Сметка", "Отказ", "Последно"])
+        self.tables_note = QLabel()
+        self.tables_note.setWordWrap(True)
+        self.tables_note.setStyleSheet("color:#475467;")
+        lv.addWidget(self.tables_note)
+        self.tbl = QTableWidget(0, 7)
+        self.tbl.setHorizontalHeaderLabels(["Маса", "Зона", "Сервитьор", "Сметка", "Отказ", "POS", "Последно"])
         _style(self.tbl)
         self.tbl.setSelectionBehavior(QAbstractItemView.SelectItems)
         self.tbl.setSelectionMode(QAbstractItemView.SingleSelection)
-        self.tbl.cellDoubleClicked.connect(lambda r, c: self.learn_selected() if 1 <= c <= 3 else None)
+        self.tbl.cellDoubleClicked.connect(lambda r, c: self.learn_selected() if 2 <= c <= 4 else None)
         lv.addWidget(self.tbl)
         split.addWidget(left)
 
@@ -207,8 +228,8 @@ class ButtonsTab(QWidget):
             self._learn_got(evt["code"])
             return
         self._add_live(evt)
-        if evt["table"]:
-            self.last_by_table[evt["table"]] = (evt["action"], time.time())
+        if evt["tableId"]:
+            self.last_by_table[evt["tableId"]] = (evt["action"], time.time())
             self.render_tables()
             sent = self.send_to_pos(pos_event(evt))
             log.info("Маса %s → %s (%s)%s", evt["table"], evt["actionLabel"], evt["code"],
@@ -236,22 +257,54 @@ class ButtonsTab(QWidget):
         while t.rowCount() > MAX_LIVE:
             t.removeRow(t.rowCount() - 1)
 
-    def assign_code(self, code: str, table: str = "", action: str = "call") -> None:
-        dlg = AssignDialog(self, code, self.map.sorted_tables(), table, action)
-        if dlg.exec() != QDialog.Accepted:
-            return
-        table = dlg.c_table.currentText().strip()
-        if not table:
-            return
-        self._assign(table, dlg.c_action.currentData(), code)
+    def _need_tables(self) -> bool:
+        if self.map.names:
+            return True
+        QMessageBox.information(self, "Маси", "Още няма маси от POS. Агентът трябва да е свързан с POS "
+                                              "системата – масите се зареждат автоматично.")
+        return False
 
-    def _assign(self, table: str, action: str, code: str) -> None:
-        old = self.map.assign(table, action, code)
+    def assign_code(self, code: str) -> None:
+        if not self._need_tables():
+            return
+        dlg = TableDialog(self, f"Обвържи бутон {code}", self.map, code)
+        if dlg.exec() == QDialog.Accepted and dlg.c_table.currentData():
+            self._assign(dlg.c_table.currentData(), dlg.c_action.currentData(), code)
+
+    def _assign(self, tid: str, action: str, code: str) -> None:
+        old = self.map.assign(tid, action, code)
+        name = self.map.name(tid)
         if old:
             log.warning("Бутон %s е преместен от маса %s / %s към маса %s / %s",
-                        code, old[0], ACTIONS[old[1]], table, ACTIONS[action])
+                        code, self.map.name(old[0]), ACTIONS[old[1]], name, ACTIONS[action])
+            self.sync.pop(old, None)
         else:
-            log.info("Бутон %s → маса %s / %s", code, table, ACTIONS[action])
+            log.info("Бутон %s → маса %s / %s", code, name, ACTIONS[action])
+        self._send_binding(binding_event("assign", tid, name, action, code.upper(), old), (tid, action))
+
+    def _send_binding(self, ev: dict, key: tuple[str, str]) -> None:
+        ev["id"] = str(uuid.uuid4())
+        self.pending_ids[ev["id"]] = key
+        self.sync[key] = ("pending", ev["id"])
+        if not self.send_to_pos(ev, durable=True):
+            log.warning("Агентът не е свързан с POS – обвързването ще се изпрати при свързване")
+        self.render_tables()
+
+    # извиква се от главния прозорец при събития от агента
+    def set_pos_tables(self, tables: list) -> None:
+        self.map.set_pos_tables(tables)
+        log.info("Маси от POS: %d", len(self.map.names))
+        self.render_tables()
+
+    def on_event_ack(self, ev_id: str, ok: bool, error: Optional[str]) -> None:
+        key = self.pending_ids.pop(ev_id, None)
+        if not key:
+            return
+        if ok:
+            self.sync.pop(key, None)
+        else:
+            self.sync[key] = ("error", error or "отказано")
+            log.error("POS отказа обвързването за маса %s / %s: %s", self.map.name(key[0]), ACTIONS[key[1]], error)
         self.render_tables()
 
     # ------------------------------------------------------------------ маси
@@ -259,46 +312,56 @@ class ButtonsTab(QWidget):
         sel = self._selected()
         t = self.tbl
         t.setRowCount(0)
-        for table in self.map.sorted_tables():
+        for tid in self.map.sorted_tables():
             row = t.rowCount()
             t.insertRow(row)
-            acts = self.map.tables[table]
-            last = self.last_by_table.get(table)
+            acts = self.map.tables.get(tid, {})
+            last = self.last_by_table.get(tid)
             last_txt = f"{ACTIONS[last[0]]} {datetime.fromtimestamp(last[1]):%H:%M:%S}" if last else ""
-            vals = [table] + [acts.get(a, "") for a in ACTION_ORDER] + [last_txt]
+            states = [self.sync.get((tid, a)) for a in ACTION_ORDER]
+            if any(s and s[0] == "error" for s in states):
+                pos_txt, pos_color = "✗ " + next(s[1] for s in states if s and s[0] == "error"), RED
+            elif any(states):
+                pos_txt, pos_color = "⏳ чака POS", AMBER
+            else:
+                pos_txt, pos_color = ("✓" if acts else ""), GREEN
+            vals = [self.map.name(tid), self.map.areas.get(tid, "")] + [acts.get(a, "") for a in ACTION_ORDER] \
+                + [pos_txt, last_txt]
             for c, val in enumerate(vals):
-                it = QTableWidgetItem(val if (val or c in (0, 4)) else "— (двоен клик) —")
-                it.setData(Qt.UserRole, table)
-                if 1 <= c <= 3 and not val:
+                it = QTableWidgetItem(val if (val or not 2 <= c <= 4) else "— (двоен клик) —")
+                it.setData(Qt.UserRole, tid)
+                if 2 <= c <= 4 and not val:
                     it.setForeground(QBrush(QColor(GREY)))
-                if c == 4 and last:
+                if c == 5:
+                    it.setForeground(QBrush(QColor(pos_color)))
+                if c == 6 and last:
                     it.setForeground(QBrush(QColor(ACTION_COLOR[last[0]])))
                 t.setItem(row, c, it)
-            if sel and sel[0] == table:
+            if sel and sel[0] == tid:
                 t.setCurrentCell(row, sel[1])
+        n = len(self.map.names)
+        self.tables_note.setText(
+            "" if n else "Няма маси от POS. Свържете агента с POS системата – масите се зареждат автоматично.")
+        self.tables_note.setVisible(not n)
+        self.b_wiz.setEnabled(bool(n))
 
     def _selected(self) -> Optional[tuple[str, int]]:
         it = self.tbl.currentItem()
         return (it.data(Qt.UserRole), self.tbl.currentColumn()) if it else None
 
     def wizard(self) -> None:
-        nxt = 1
-        while str(nxt) in self.map.tables:
-            nxt += 1
-        name, ok = QInputDialog.getText(self, "Нова маса", "Номер / име на масата:", text=str(nxt))
-        name = name.strip()
-        if not ok or not name:
+        if not self._need_tables():
             return
-        self.map.add_table(name)
-        self.render_tables()
-        self._learn_start(name, list(ACTION_ORDER))
+        dlg = TableDialog(self, "Обвържи маса", self.map, tid=(self._selected() or ("",))[0], action=None)
+        if dlg.exec() == QDialog.Accepted and dlg.c_table.currentData():
+            self._learn_start(dlg.c_table.currentData(), list(ACTION_ORDER))
 
     def learn_selected(self) -> None:
         sel = self._selected()
-        if not sel or not 1 <= sel[1] <= 3:
+        if not sel or not 2 <= sel[1] <= 4:
             QMessageBox.information(self, "Научи бутон", "Изберете клетка в колона Сервитьор, Сметка или Отказ.")
             return
-        self._learn_start(sel[0], [ACTION_ORDER[sel[1] - 1]])
+        self._learn_start(sel[0], [ACTION_ORDER[sel[1] - 2]])
 
     def _learn_start(self, table: str, queue: list[str]) -> None:
         self.learn = {"table": table, "queue": queue}
@@ -310,7 +373,7 @@ class ButtonsTab(QWidget):
             self.banner.setVisible(False)
             return
         a = self.learn["queue"][0]
-        self.banner_text.setText(f"Натиснете бутона „{ACTIONS[a].upper()}“ на маса {self.learn['table']}…")
+        self.banner_text.setText(f"Натиснете бутона „{ACTIONS[a].upper()}“ на маса {self.map.name(self.learn['table'])}…")
         self.banner.setVisible(True)
 
     def _learn_got(self, code: str) -> None:
@@ -329,25 +392,10 @@ class ButtonsTab(QWidget):
 
     def clear_selected(self) -> None:
         sel = self._selected()
-        if sel and 1 <= sel[1] <= 3:
-            self.map.unassign(sel[0], ACTION_ORDER[sel[1] - 1])
-            self.render_tables()
-
-    def rename_table(self) -> None:
-        sel = self._selected()
-        if not sel:
+        if not sel or not 2 <= sel[1] <= 4:
             return
-        new, ok = QInputDialog.getText(self, "Преименувай маса", "Ново име:", text=sel[0])
-        if ok and new.strip() and new.strip() != sel[0]:
-            try:
-                self.map.rename_table(sel[0], new.strip())
-            except ValueError as e:
-                QMessageBox.warning(self, "Преименувай", str(e))
-            self.render_tables()
-
-    def delete_table(self) -> None:
-        sel = self._selected()
-        if sel and QMessageBox.question(self, "Изтрий маса", f"Да се изтрие ли маса {sel[0]} и бутоните ѝ?") \
-                == QMessageBox.Yes:
-            self.map.remove_table(sel[0])
-            self.render_tables()
+        action = ACTION_ORDER[sel[1] - 2]
+        code = self.map.unassign(sel[0], action)
+        if code:
+            log.info("Изчистен бутон %s от маса %s / %s", code, self.map.name(sel[0]), ACTIONS[action])
+            self._send_binding(binding_event("unassign", sel[0], self.map.name(sel[0]), action, code), (sel[0], action))

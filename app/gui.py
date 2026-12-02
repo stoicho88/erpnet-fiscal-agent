@@ -77,13 +77,27 @@ class AgentRunner:
         self.task: Optional[asyncio.Task] = None
         self.agent: Optional[FiscalAgent] = None
 
-    def send_event(self, event: dict) -> bool:
-        """Праща събитие към POS. True = изпратено/в опашка при свързан агент."""
+    def send_event(self, event: dict, durable: bool = False) -> bool:
+        """Праща събитие към POS. True = агентът е свързан (изпратено веднага).
+        durable: ако агентът е спрян – записваме във файла с чакащи, агентът го праща при старт."""
         agent = self.agent
-        if not (self.running and agent):
-            return False
-        agent.send_event_threadsafe(event)
-        return agent.ws is not None
+        if self.running and agent:
+            agent.send_event_threadsafe(event, durable=durable)
+            return agent.ws is not None
+        if durable:
+            import json as _json
+            import uuid as _uuid
+            path = data_dir() / "pending_pos_events.json"
+            pending = _json.loads(path.read_text("utf-8")) if path.exists() else {}
+            ev = {**event, "queuedAt": __import__("time").time()}
+            ev.setdefault("id", str(_uuid.uuid4()))
+            pending[ev["id"]] = ev
+            path.write_text(_json.dumps(pending, ensure_ascii=False, indent=1), "utf-8")
+        return False
+
+    def request_tables(self) -> None:
+        if self.running and self.agent:
+            self.agent.request_tables_threadsafe()
 
     @property
     def running(self) -> bool:
@@ -199,7 +213,8 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_devices_tab(), "Касови апарати")
         self.buttons_tab = ButtonsTab(ButtonMap(data_dir() / "table_buttons.json"), cfg.receiver_key,
-                                      self.runner.send_event, lambda t, x: self.notify(t, x))
+                                      self.runner.send_event, self.runner.request_tables,
+                                      lambda t, x: self.notify(t, x))
         self.tabs.addTab(self.buttons_tab, "Бутони на масите")
         self.ports_tab = self._build_ports_tab()
         self.tabs.addTab(self.ports_tab, "COM портове")
@@ -573,6 +588,10 @@ class MainWindow(QMainWindow):
         elif kind == "stopped":
             if self.agent_state != "auth_failed":
                 self.set_agent_state("stopped")
+        elif kind == "pos_tables":
+            self.buttons_tab.set_pos_tables(p.get("tables", []))
+        elif kind == "event_ack":
+            self.buttons_tab.on_event_ack(p.get("id"), p.get("ok", True), p.get("error"))
         elif kind == "result" and not p.get("ok"):
             e = p.get("error") or {}
             code = e.get("code") or ""

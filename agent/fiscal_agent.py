@@ -30,6 +30,7 @@ import signal
 import socket
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import urlencode
@@ -86,6 +87,10 @@ class FiscalAgent:
         self.loop: asyncio.AbstractEventLoop | None = None
         self.pending_events: list[dict] = []          # събития, докато няма връзка с POS
         self.event_ttl = 60.0                         # по-стари не се пращат (повикване отпреди минути е безсмислено)
+        # „трайни“ събития (обвързване на бутон) – не изтичат, пазят се на диска до event_ack от POS
+        self.durable_path = journal_path.with_name("pending_pos_events.json")
+        self.durable: dict[str, dict] = (json.loads(self.durable_path.read_text("utf-8"))
+                                         if self.durable_path.exists() else {})
 
     def emit(self, kind: str, **payload) -> None:
         if self.on_event:
@@ -137,9 +142,19 @@ class FiscalAgent:
                           f"Има {len(self.printers)} апарата – подайте printerId: {', '.join(self.printers)}")
 
     # --------------------------------------------------------------- събития към POS
-    def send_event_threadsafe(self, event: dict) -> None:
-        """Вика се от друга нишка (GUI / бутоните на масите)."""
+    def _save_durable(self) -> None:
+        tmp = self.durable_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.durable, ensure_ascii=False, indent=1), "utf-8")
+        tmp.replace(self.durable_path)
+
+    def send_event_threadsafe(self, event: dict, durable: bool = False) -> None:
+        """Вика се от друга нишка (GUI / бутоните на масите).
+        durable=True: събитието има "id", пази се до {"type":"event_ack","id":...} от POS."""
         event = {**event, "agentId": self.agent_id, "queuedAt": time.time()}
+        if durable:
+            event.setdefault("id", str(uuid.uuid4()))
+            self.durable[event["id"]] = event
+            self._save_durable()
         if self.loop and self.loop.is_running():
             self.loop.call_soon_threadsafe(lambda: asyncio.ensure_future(self._send_event(event)))
         else:
@@ -147,6 +162,8 @@ class FiscalAgent:
 
     async def _send_event(self, event: dict) -> None:
         if self.ws is None:
+            if event.get("id") in self.durable:       # ще се изпрати от _flush_events при свързване
+                return
             self.pending_events.append(event)
             self.pending_events = self.pending_events[-200:]
             return
@@ -154,9 +171,30 @@ class FiscalAgent:
             await self.ws.send(json.dumps({k: v for k, v in event.items() if k != "queuedAt"},
                                           ensure_ascii=False, default=str))
         except ConnectionClosed:
-            self.pending_events.append(event)
+            if event.get("id") not in self.durable:
+                self.pending_events.append(event)
+
+    def request_tables_threadsafe(self) -> None:
+        if self.loop and self.loop.is_running():
+            self.loop.call_soon_threadsafe(lambda: asyncio.ensure_future(self._request_tables()))
+
+    async def _request_tables(self) -> None:
+        if self.ws is not None:
+            try:
+                await self.ws.send(json.dumps({"type": "get_tables", "agentId": self.agent_id}))
+            except ConnectionClosed:
+                pass
 
     async def _flush_events(self) -> None:
+        # първо трайните (обвързвания), в реда, в който са направени – после POS връща актуалните маси
+        for ev in sorted(self.durable.values(), key=lambda e: e.get("queuedAt", 0)):
+            if self.ws is None:
+                return
+            try:
+                await self.ws.send(json.dumps({k: v for k, v in ev.items() if k != "queuedAt"},
+                                              ensure_ascii=False, default=str))
+            except ConnectionClosed:
+                return
         now = time.time()
         queued, self.pending_events = self.pending_events, []
         fresh = [e for e in queued if now - e.get("queuedAt", now) <= self.event_ttl]
@@ -265,12 +303,23 @@ class FiscalAgent:
                      ", ".join(self.printers) or "няма")
             self.emit("connected", erpnetOk=ok, erpnetError=err, printers=self.printers_summary())
             await self._flush_events()
+            await self._request_tables()
             tasks: set[asyncio.Task] = set()
             async for raw in ws:
                 try:
                     msg = json.loads(raw)
                 except ValueError:
                     log.warning("Невалиден JSON от POS: %.200s", raw)
+                    continue
+                if msg.get("type") == "tables":
+                    self.emit("pos_tables", tables=msg.get("tables", []))
+                    continue
+                if msg.get("type") == "event_ack":
+                    ev = self.durable.pop(msg.get("id"), None)
+                    if ev is not None:
+                        self._save_durable()
+                    self.emit("event_ack", id=msg.get("id"), ok=msg.get("ok", True), error=msg.get("error"),
+                              event=ev)
                     continue
                 if msg.get("type") == "command":
                     t = asyncio.create_task(self.handle(ws, msg))
