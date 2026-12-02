@@ -40,6 +40,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
+from common.poshttp import HttpPosLink, PosAuthError, PosLinkClosed
 from common.erpnet import (DOCUMENT_OPS, OPERATIONS, AdaptError, ErpNetClient, ErpNetError,
                            adapt_document, driver_for, describe_messages)
 
@@ -170,7 +171,7 @@ class FiscalAgent:
         try:
             await self.ws.send(json.dumps({k: v for k, v in event.items() if k != "queuedAt"},
                                           ensure_ascii=False, default=str))
-        except ConnectionClosed:
+        except (ConnectionClosed, PosLinkClosed):
             if event.get("id") not in self.durable:
                 self.pending_events.append(event)
 
@@ -182,7 +183,7 @@ class FiscalAgent:
         if self.ws is not None:
             try:
                 await self.ws.send(json.dumps({"type": "get_tables", "agentId": self.agent_id}))
-            except ConnectionClosed:
+            except (ConnectionClosed, PosLinkClosed):
                 pass
 
     async def _flush_events(self) -> None:
@@ -193,7 +194,7 @@ class FiscalAgent:
             try:
                 await self.ws.send(json.dumps({k: v for k, v in ev.items() if k != "queuedAt"},
                                               ensure_ascii=False, default=str))
-            except ConnectionClosed:
+            except (ConnectionClosed, PosLinkClosed):
                 return
         now = time.time()
         queued, self.pending_events = self.pending_events, []
@@ -270,13 +271,16 @@ class FiscalAgent:
                   data=res.get("data"))
         try:
             await ws.send(json.dumps({"type": "result", "id": cid, **res}, ensure_ascii=False, default=str))
-        except ConnectionClosed:
+        except (ConnectionClosed, PosLinkClosed):
             log.error("Връзката падна преди да изпратя резултат за %s – POS ще го получи "
                       "като дубликат при повторна команда със същия УНП", cid)
 
     # ----------------------------------------------------------- connection
     async def run(self) -> None:
         self.loop = asyncio.get_running_loop()
+        if self.pos_url.startswith(("http://", "https://")):
+            await self._run_http()
+            return
         qs = urlencode({"token": self.token, "agent_id": self.agent_id})
         url = f"{self.pos_url}{'&' if '?' in self.pos_url else '?'}{qs}"
         log.info("Свързване към %s", self.pos_url)
@@ -290,6 +294,24 @@ class FiscalAgent:
             # 5xx и мрежови грешки се повтарят автоматично; 4xx стигат дотук
             log.error("POS отказа връзката (HTTP %s) – грешен токен/адрес? Спирам.", e.response.status_code)
             self.emit("auth_failed", status=e.response.status_code)
+
+    async def _run_http(self) -> None:
+        """POS без WebSocket (Laravel на споделен хостинг): HTTP + проверка за команди на ~2 сек."""
+        log.info("Свързване към %s (HTTP)", self.pos_url)
+        backoff = 1.0
+        while True:
+            self.emit("connecting", url=self.pos_url)
+            link = HttpPosLink(self.pos_url, self.token, self.agent_id)
+            try:
+                await self._session(link)
+            except PosAuthError as e:
+                log.error("POS отказа агента (%s) – проверете адреса и токена. Спирам.", e)
+                self.emit("auth_failed", status=e.status)
+                return
+            finally:
+                await link.close()
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 30)
 
     async def _session(self, ws: ClientConnection) -> None:
         self.ws = ws
@@ -327,6 +349,8 @@ class FiscalAgent:
                     t.add_done_callback(tasks.discard)
         except ConnectionClosed as e:
             log.warning("Връзката с POS е прекъсната (%s) – преконектване…", e.rcvd.code if e.rcvd else "-")
+        except PosLinkClosed as e:
+            log.warning("Няма връзка с POS (%s) – нов опит…", e)
         finally:
             self.ws = None
             self.emit("disconnected")

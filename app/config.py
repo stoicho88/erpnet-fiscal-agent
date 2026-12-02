@@ -120,8 +120,8 @@ class AppConfig:
 
     def validate(self) -> list[str]:
         errs = []
-        if not self.pos_url.startswith(("ws://", "wss://")):
-            errs.append("Адресът на POS трябва да започва с ws:// или wss://")
+        if not self.pos_url.startswith(("ws://", "wss://", "http://", "https://")):
+            errs.append("Адресът на POS трябва да започва с https:// (Laravel POS) или wss:// (WebSocket)")
         if not self.erpnet_url.startswith(("http://", "https://")):
             errs.append("Адресът на ErpNet.FP трябва да започва с http://")
         if not self.agent_id.strip():

@@ -64,6 +64,31 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1
 
 ---
 
+## Връзка с POS
+
+Агентът поддържа два вида POS. Видът се избира по адреса в **Настройки → Адрес на POS**:
+
+| Адрес | Вид | Кога |
+|---|---|---|
+| `https://pos.example.com` | **HTTP** – агентът пита за команди на ~2 сек | Laravel POS ([restaurant-pos](https://github.com/stoicho88/restaurant-pos)), включително на споделен хостинг без WebSockets |
+| `wss://pos.example.com/ws/agent` | **WebSocket** | POS с WebSocket сървър (демото в `backend/main.py`) |
+
+Двата вида пренасят едни и същи съобщения (команди, маси, обвързвания, натискания, потвърждения).
+
+**HTTP API, което POS трябва да има** (Laravel: `routes/web.php` → `AgentController`), с заглавки
+`Authorization: Bearer <токен>` и `X-Agent-Id: <име на агента>`:
+
+| Метод и път | Какво прави |
+|---|---|
+| `POST /api/agent/hello` | агентът, хостът, касовите апарати, състоянието на ErpNet.FP → `{"ok":true,"pollSeconds":2,"tablesVersion":"…"}` |
+| `GET /api/agent/tables` | `{"tables":[{"id","name","area","buttons":{…}}],"version":"…"}` |
+| `GET /api/agent/commands` | чакащите команди `{"commands":[{"type":"command","id","op","printerId","data"}],"tablesVersion":"…"}`; при нова версия агентът изтегля масите |
+| `POST /api/agent/commands/{id}/result` | `{"ok":true,"data":{receiptNumber,…}}` или `{"ok":false,"error":{"code","text"}}` |
+| `POST /api/agent/events` | `{"events":[…]}` (`button_binding`, `table_button`) → `{"acks":[{"id","ok","error"}],"tablesVersion"}` |
+
+Грешен токен (401) спира агента и програмата го показва. Ако POS не отговаря, агентът опитва отново:
+след 1, 2, 4… до 30 сек.
+
 ## Архитектура
 
 ```

@@ -407,7 +407,7 @@ class MainWindow(QMainWindow):
         g1 = QGroupBox("Връзка с POS системата (WebSocket)")
         f1 = QFormLayout(g1)
         self.e_pos = QLineEdit(self.cfg.pos_url)
-        self.e_pos.setPlaceholderText("wss://pos.example.com/ws/agent")
+        self.e_pos.setPlaceholderText("https://pos.example.com  (или wss://…/ws/agent за WebSocket POS)")
         tok_row = QHBoxLayout()
         self.e_token = QLineEdit(self.cfg.token)
         self.e_token.setEchoMode(QLineEdit.Password)

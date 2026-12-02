@@ -29,6 +29,7 @@ jobs:
           python simulators/pos_simulator.py --auto
           python tests/netscan_check.py
           python tests/buttons_check.py
+          python tests/pos_http_check.py
 
   windows:
     name: Windows инсталатор
