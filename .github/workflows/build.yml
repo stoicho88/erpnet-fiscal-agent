@@ -21,6 +21,8 @@ jobs:
       - run: pip install -r requirements.txt
       - name: Автоматичен тест агент ↔ POS ↔ ErpNet.FP mock
         run: |
+          # симулираният офис принтер слуша на 631 (IPP) – разрешаваме портове < 1024 без root
+          sudo sysctl -w net.ipv4.ip_unprivileged_port_start=0
           MOCK_DELAY=0.05 python simulators/erpnet_fp_mock.py &
           sleep 3
           python agent/fiscal_agent.py --pos ws://127.0.0.1:8765/ws/agent &
