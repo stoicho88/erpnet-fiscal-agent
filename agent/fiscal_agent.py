@@ -83,6 +83,9 @@ class FiscalAgent:
         self.locks: dict[str, asyncio.Lock] = {}
         self.printers: dict[str, dict] = {}
         self.ws: ClientConnection | None = None
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.pending_events: list[dict] = []          # събития, докато няма връзка с POS
+        self.event_ttl = 60.0                         # по-стари не се пращат (повикване отпреди минути е безсмислено)
 
     def emit(self, kind: str, **payload) -> None:
         if self.on_event:
@@ -132,6 +135,35 @@ class FiscalAgent:
             raise ErpNetError("AGENT_NO_PRINTERS", "ErpNet.FP не вижда нито един касов апарат")
         raise ErpNetError("AGENT_PRINTER_REQUIRED",
                           f"Има {len(self.printers)} апарата – подайте printerId: {', '.join(self.printers)}")
+
+    # --------------------------------------------------------------- събития към POS
+    def send_event_threadsafe(self, event: dict) -> None:
+        """Вика се от друга нишка (GUI / бутоните на масите)."""
+        event = {**event, "agentId": self.agent_id, "queuedAt": time.time()}
+        if self.loop and self.loop.is_running():
+            self.loop.call_soon_threadsafe(lambda: asyncio.ensure_future(self._send_event(event)))
+        else:
+            self.pending_events.append(event)
+
+    async def _send_event(self, event: dict) -> None:
+        if self.ws is None:
+            self.pending_events.append(event)
+            self.pending_events = self.pending_events[-200:]
+            return
+        try:
+            await self.ws.send(json.dumps({k: v for k, v in event.items() if k != "queuedAt"},
+                                          ensure_ascii=False, default=str))
+        except ConnectionClosed:
+            self.pending_events.append(event)
+
+    async def _flush_events(self) -> None:
+        now = time.time()
+        queued, self.pending_events = self.pending_events, []
+        fresh = [e for e in queued if now - e.get("queuedAt", now) <= self.event_ttl]
+        if len(fresh) < len(queued):
+            log.warning("Пропуснати %d стари събития (по-стари от %d сек)", len(queued) - len(fresh), self.event_ttl)
+        for e in fresh:
+            await self._send_event(e)
 
     # --------------------------------------------------------------- commands
     async def execute(self, cmd: dict) -> dict:
@@ -206,6 +238,7 @@ class FiscalAgent:
 
     # ----------------------------------------------------------- connection
     async def run(self) -> None:
+        self.loop = asyncio.get_running_loop()
         qs = urlencode({"token": self.token, "agent_id": self.agent_id})
         url = f"{self.pos_url}{'&' if '?' in self.pos_url else '?'}{qs}"
         log.info("Свързване към %s", self.pos_url)
@@ -231,6 +264,7 @@ class FiscalAgent:
             log.info("Свързан. ErpNet.FP: %s, апарати: %s", "OK" if ok else err,
                      ", ".join(self.printers) or "няма")
             self.emit("connected", erpnetOk=ok, erpnetError=err, printers=self.printers_summary())
+            await self._flush_events()
             tasks: set[asyncio.Task] = set()
             async for raw in ws:
                 try:

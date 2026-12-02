@@ -82,10 +82,14 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
   Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
+; Защитна стена: входящи UDP 47800 (откриване на Raspberry Pi приемниците на бутоните)
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""ErpNet Fiscal Agent"""; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""ErpNet Fiscal Agent"" dir=in action=allow program=""{app}\{#AppExe}"" enable=yes profile=private,domain"; Flags: runhidden
 Filename: "{app}\{#AppExe}"; Description: "{cm:Launch}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM {#AppExe}"; Flags: runhidden; RunOnceId: "KillAgent"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""ErpNet Fiscal Agent"""; Flags: runhidden; RunOnceId: "DelFirewall"
 
 [UninstallDelete]
 ; Настройките в %APPDATA%\ErpNetFiscalAgent остават (токен, журнал на УНП)

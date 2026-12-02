@@ -21,7 +21,9 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
 
 from agent.fiscal_agent import FiscalAgent
 from app import __version__, autostart, netscan, ports
+from app.buttons_tab import ButtonsTab
 from app.netdialog import AddNetworkPrinterDialog
+from app.tablebuttons import ButtonMap
 from app.config import APP_NAME, APP_TITLE, AppConfig, data_dir, log_dir
 from common.erpnet import DRIVERS, ERROR_CODES, ErpNetClient, ErpNetError, driver_for, is_ok
 
@@ -73,6 +75,15 @@ class AgentRunner:
         self.thread: Optional[threading.Thread] = None
         self.loop: Optional[asyncio.AbstractEventLoop] = None
         self.task: Optional[asyncio.Task] = None
+        self.agent: Optional[FiscalAgent] = None
+
+    def send_event(self, event: dict) -> bool:
+        """Праща събитие към POS. True = изпратено/в опашка при свързан агент."""
+        agent = self.agent
+        if not (self.running and agent):
+            return False
+        agent.send_event_threadsafe(event)
+        return agent.ws is not None
 
     @property
     def running(self) -> bool:
@@ -88,6 +99,7 @@ class AgentRunner:
             agent = FiscalAgent(cfg.pos_url, cfg.token, cfg.agent_id, cfg.erpnet_url,
                                 cfg.default_printer or None, data_dir() / "agent_journal.json",
                                 on_event=lambda k, p: self.bridge.agent_event.emit(k, p))
+            self.agent = agent
 
             async def main():
                 self.task = asyncio.current_task()
@@ -186,6 +198,9 @@ class MainWindow(QMainWindow):
         root.addLayout(self._build_header())
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_devices_tab(), "Касови апарати")
+        self.buttons_tab = ButtonsTab(ButtonMap(data_dir() / "table_buttons.json"), cfg.receiver_key,
+                                      self.runner.send_event, lambda t, x: self.notify(t, x))
+        self.tabs.addTab(self.buttons_tab, "Бутони на масите")
         self.ports_tab = self._build_ports_tab()
         self.tabs.addTab(self.ports_tab, "COM портове")
         self.settings_tab = self._build_settings_tab()
@@ -212,6 +227,8 @@ class MainWindow(QMainWindow):
         self.bridge.remove_done.connect(self.on_remove_done)
         if cfg.net_autoscan:
             QTimer.singleShot(1500, self.scan_network)
+        if cfg.buttons_enabled:
+            self.buttons_tab.start()
         self.bridge.op_done.connect(self.on_op_done)
         self._setup_logging()
 
@@ -417,6 +434,16 @@ class MainWindow(QMainWindow):
         self.k_scan.setChecked(self.cfg.net_autoscan)
         f2.addRow("Мрежи за търсене:", self.e_ranges)
         f2.addRow("", self.k_scan)
+
+        g4 = QGroupBox("Бутони на масите (Raspberry Pi приемници)")
+        f4 = QFormLayout(g4)
+        self.k_buttons = QCheckBox("Търси приемници и препращай натисканията към POS")
+        self.k_buttons.setChecked(self.cfg.buttons_enabled)
+        self.e_rkey = QLineEdit(self.cfg.receiver_key)
+        self.e_rkey.setEchoMode(QLineEdit.Password)
+        self.e_rkey.setPlaceholderText("празно, ако на Pi не е зададен RECEIVER_KEY")
+        f4.addRow("", self.k_buttons)
+        f4.addRow("Ключ на приемниците:", self.e_rkey)
         f2.addRow("", dl)
 
         g3 = QGroupBox("Стартиране")
@@ -443,7 +470,7 @@ class MainWindow(QMainWindow):
                       f'Логове: {log_dir()}<br>Версия {__version__}</span>')
         info.setTextInteractionFlags(Qt.TextSelectableByMouse)
 
-        for g in (g1, g2, g3):
+        for g in (g1, g2, g4, g3):
             v.addWidget(g)
         v.addLayout(btns)
         v.addStretch()
@@ -912,7 +939,8 @@ class MainWindow(QMainWindow):
             default_printer=self.c_printer.currentText().strip().lower(),
             autostart_agent=self.k_agent.isChecked(), start_minimized=self.k_min.isChecked(),
             status_refresh_sec=self.s_refresh.value(),
-            net_autoscan=self.k_scan.isChecked(), net_ranges=self.e_ranges.text().strip())
+            net_autoscan=self.k_scan.isChecked(), net_ranges=self.e_ranges.text().strip(),
+            buttons_enabled=self.k_buttons.isChecked(), receiver_key=self.e_rkey.text().strip())
 
     def save_settings(self) -> None:
         new = self.form_config()
@@ -931,8 +959,14 @@ class MainWindow(QMainWindow):
         except OSError as e:
             QMessageBox.critical(self, APP_TITLE, f"Настройките не можаха да се запишат:\n{e}")
             return
-        self.cfg = new
+        old_cfg, self.cfg = self.cfg, new
         log.info("Настройките са запазени")
+        if new.buttons_enabled and not old_cfg.buttons_enabled:
+            self.buttons_tab.start()
+        elif not new.buttons_enabled and old_cfg.buttons_enabled:
+            self.buttons_tab.stop()
+        if new.receiver_key != old_cfg.receiver_key:
+            self.buttons_tab.hub.set_key(new.receiver_key)
         self._apply_timer()
         was_running = self.runner.running
         self.stop_agent()
@@ -973,6 +1007,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, ev) -> None:
         if self.quitting or not self.tray.isVisible():
             self.runner.stop()
+            self.buttons_tab.stop()
             ev.accept()
             QApplication.quit()
             return

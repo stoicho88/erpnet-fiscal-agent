@@ -60,6 +60,8 @@ class PosSimulator:
                     self.hello = msg
                     self.connected.set()
                     self.print_hello()
+                elif msg["type"] == "event" and msg.get("event") == "table_button":
+                    print(f"\n{C['b']}🔔 Маса {msg['table']} – {msg['actionLabel']}{C['x']} (бутон {msg['buttonId']})")
                 elif msg["type"] == "result":
                     fut = self.pending.pop(msg["id"], None)
                     if fut and not fut.done():

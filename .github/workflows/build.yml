@@ -28,6 +28,7 @@ jobs:
           python agent/fiscal_agent.py --pos ws://127.0.0.1:8765/ws/agent &
           python simulators/pos_simulator.py --auto
           python tests/netscan_check.py
+          python tests/buttons_check.py
 
   windows:
     name: Windows инсталатор
@@ -117,9 +118,18 @@ jobs:
           name: ErpNetFiscalAgent-Setup-${{ steps.ver.outputs.version }}
           path: dist/installer/*.exe
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: raspberry-table-receiver
+          path: raspberry/
+
       - name: GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/installer/*.exe
+          files: |
+            dist/installer/*.exe
+            raspberry/table_receiver.py
+            raspberry/install.sh
+            raspberry/table-receiver.service
           generate_release_notes: true

@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="bg">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Маси – повиквания</title>
+<style>
+  :root { --call:#f79009; --bill:#1570ef; --bg:#f5f6f8; --b:#d0d5dd; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.4 system-ui, sans-serif; background:var(--bg); color:#101828; }
+  header { display:flex; align-items:center; gap:16px; padding:14px 20px; background:#fff; border-bottom:1px solid var(--b); }
+  h1 { font-size:18px; margin:0; }
+  #conn { font-size:13px; color:#667085; }
+  #conn.ok::before { content:"● "; color:#12b76a; } #conn.bad::before { content:"● "; color:#f04438; }
+  .legend { margin-left:auto; display:flex; gap:14px; font-size:13px; color:#475467; }
+  .legend i { display:inline-block; width:12px; height:12px; border-radius:3px; margin-right:5px; vertical-align:-1px; }
+  main { padding:20px; display:grid; grid-template-columns: 1fr 320px; gap:20px; }
+  #grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(140px, 1fr)); gap:14px; align-content:start; }
+  .table { background:#fff; border:2px solid var(--b); border-radius:14px; height:120px; padding:12px; cursor:pointer;
+           display:flex; flex-direction:column; justify-content:space-between; transition:transform .15s; user-select:none; }
+  .table:hover { transform:translateY(-2px); }
+  .table .n { font-size:28px; font-weight:700; }
+  .table .a { font-size:14px; font-weight:600; }
+  .table .t { font-size:12px; color:#667085; }
+  .table.call { border-color:var(--call); background:#fffaeb; animation:pulse 1.2s infinite; }
+  .table.call .a { color:var(--call); }
+  .table.bill { border-color:var(--bill); background:#eff8ff; }
+  .table.bill .a { color:var(--bill); }
+  @keyframes pulse { 50% { box-shadow:0 0 0 8px rgba(247,144,9,.18); } }
+  aside { background:#fff; border:1px solid var(--b); border-radius:12px; padding:14px; max-height:calc(100vh - 110px); overflow:auto; }
+  aside h2 { font-size:14px; margin:0 0 10px; }
+  .ev { font-size:13px; padding:6px 0; border-bottom:1px solid #f2f4f7; display:flex; gap:8px; }
+  .ev b { min-width:54px; } .ev .tm { color:#98a2b3; margin-left:auto; }
+  .empty { color:#98a2b3; grid-column:1/-1; padding:40px; text-align:center; }
+  #sound { font:inherit; font-size:13px; padding:5px 10px; border-radius:6px; border:1px solid var(--b); background:#fff; cursor:pointer; }
+  @media (max-width:800px) { main { grid-template-columns:1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Повиквания от масите</h1>
+  <span id="conn">свързване…</span>
+  <button id="sound">🔔 Включи звук</button>
+  <div class="legend"><span><i style="background:var(--call)"></i>Сервитьор</span>
+    <span><i style="background:var(--bill)"></i>Сметка</span><span>Клик върху маса = видяно</span></div>
+</header>
+<main>
+  <div id="grid"><div class="empty">Масите се появяват тук при първото натискане на бутон.</div></div>
+  <aside><h2>Последни събития</h2><div id="events"></div></aside>
+</main>
+<script>
+const tables = new Map();   // table → {action, actionLabel, ts}
+let audio = null;
+
+function beep(freq) {
+  if (!audio) return;
+  const o = audio.createOscillator(), g = audio.createGain();
+  o.frequency.value = freq; o.connect(g); g.connect(audio.destination);
+  g.gain.setValueAtTime(0.2, audio.currentTime); g.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + 0.5);
+  o.start(); o.stop(audio.currentTime + 0.5);
+}
+document.getElementById("sound").onclick = (e) => {
+  audio = audio || new AudioContext(); e.target.textContent = "🔔 Звукът е включен"; beep(880);
+};
+
+function ago(ts) {
+  const s = Math.max(0, Math.round(Date.now() / 1000 - ts));
+  return s < 60 ? `преди ${s} сек` : `преди ${Math.floor(s / 60)} мин`;
+}
+function sortKey(t) { return isNaN(t) ? [1, t] : [0, +t]; }
+
+function render() {
+  const grid = document.getElementById("grid");
+  if (!tables.size) return;
+  const keys = [...tables.keys()].sort((a, b) => {
+    const [x, y] = [sortKey(a), sortKey(b)]; return x[0] - y[0] || (x[1] > y[1] ? 1 : x[1] < y[1] ? -1 : 0);
+  });
+  grid.innerHTML = "";
+  for (const k of keys) {
+    const s = tables.get(k);
+    const el = document.createElement("div");
+    el.className = "table " + (s.action || "");
+    el.innerHTML = `<div class="n"></div><div class="a"></div><div class="t"></div>`;
+    el.querySelector(".n").textContent = k;
+    el.querySelector(".a").textContent = s.action ? s.actionLabel : "свободна";
+    el.querySelector(".t").textContent = s.action ? ago(s.ts) : "";
+    el.onclick = () => s.action && fetch(`/api/tables/${encodeURIComponent(k)}/ack`, { method: "POST" });
+    grid.appendChild(el);
+  }
+}
+
+function addEvent(text, ts) {
+  const box = document.getElementById("events");
+  const row = document.createElement("div");
+  row.className = "ev";
+  row.innerHTML = `<span></span><span class="tm"></span>`;
+  row.firstChild.textContent = text;
+  row.lastChild.textContent = new Date(ts * 1000).toLocaleTimeString("bg-BG");
+  box.prepend(row);
+  while (box.children.length > 100) box.lastChild.remove();
+}
+
+function connect() {
+  const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/ui`);
+  const conn = document.getElementById("conn");
+  ws.onopen = () => { conn.textContent = "свързан"; conn.className = "ok"; };
+  ws.onclose = () => { conn.textContent = "няма връзка – нов опит…"; conn.className = "bad"; setTimeout(connect, 2000); };
+  ws.onmessage = (m) => {
+    const msg = JSON.parse(m.data);
+    if (msg.type === "snapshot") {
+      for (const s of msg.tables) tables.set(String(s.table), s);
+    } else if (msg.type === "table_button") {
+      const t = String(msg.table);
+      tables.set(t, msg.action === "cancel" ? { action: null } : msg);
+      addEvent(`Маса ${t} – ${msg.actionLabel}`, msg.ts);
+      if (msg.action === "call") beep(880); else if (msg.action === "bill") beep(660);
+    } else if (msg.type === "table_ack") {
+      tables.set(String(msg.table), { action: null });
+      addEvent(`Маса ${msg.table} – видяно`, Date.now() / 1000);
+    }
+    render();
+  };
+}
+connect();
+setInterval(render, 5000);
+</script>
+</body>
+</html>

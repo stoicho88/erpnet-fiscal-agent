@@ -88,6 +88,8 @@ class AppConfig:
     status_refresh_sec: int = 60          # 0 = без автоматична проверка на апаратите
     net_autoscan: bool = True             # търсене на мрежови апарати при стартиране
     net_ranges: str = ""                  # празно = /24 около локалните адреси
+    buttons_enabled: bool = True          # бутони на масите (Raspberry Pi приемници)
+    receiver_key: str = ""                # ключ за достъп до приемниците (ако е зададен на Pi)
 
     @classmethod
     def path(cls) -> Path:

@@ -7,6 +7,10 @@ POS бекенд (FastAPI).
   POST /api/agents/command          → произволна команда към агент (z_report, status, ...)
   POST /api/agents/print-receipt    → prepare-receipt + печат през агента в една заявка
   GET  /                            → тестова страница (static/index.html)
+  GET  /tables                      → визуални маси: светват при натиснат бутон (static/tables.html)
+  WS   /ws/ui                       → събития към ERP екраните (table_button, table_ack)
+  GET  /api/tables                  → текущо състояние на масите
+  POST /api/tables/{table}/ack      → сервитьорът е видял повикването
 
 Стартиране:  uvicorn backend.main:app --reload --port 8000   (от папката pos-fiscal)
 """
@@ -116,6 +120,73 @@ class AgentHub:
 hub = AgentHub()
 
 
+# ---------------------------------------------------------------------------
+# 3) Бутони на масите → ERP екрани
+# ---------------------------------------------------------------------------
+class TableBoard:
+    """Последно състояние за всяка маса + WebSocket клиенти (екрани на сервитьорите)."""
+
+    def __init__(self):
+        self.state: dict[str, dict] = {}
+        self.ui: set[WebSocket] = set()
+
+    async def broadcast(self, msg: dict) -> None:
+        data = json.dumps(msg, ensure_ascii=False)
+        for ws in list(self.ui):
+            try:
+                await ws.send_text(data)
+            except Exception:
+                self.ui.discard(ws)
+
+    async def button(self, agent_id: str, ev: dict) -> None:
+        table, action = str(ev.get("table")), ev.get("action")
+        if action == "cancel":
+            self.state.pop(table, None)
+        else:
+            self.state[table] = {"table": table, "action": action, "actionLabel": ev.get("actionLabel"),
+                                 "buttonId": ev.get("buttonId"), "ts": ev.get("ts"), "agentId": agent_id}
+        log.info("Маса %s: %s (бутон %s, агент %s)", table, ev.get("actionLabel"), ev.get("buttonId"), agent_id)
+        await self.broadcast({**{k: v for k, v in ev.items() if k not in ("type", "event")},
+                              "type": "table_button", "agentId": agent_id})
+
+    async def ack(self, table: str) -> None:
+        self.state.pop(table, None)
+        await self.broadcast({"type": "table_ack", "table": table})
+
+
+board = TableBoard()
+
+
+@app.websocket("/ws/ui")
+async def ws_ui(ws: WebSocket):
+    await ws.accept()
+    board.ui.add(ws)
+    try:
+        await ws.send_text(json.dumps({"type": "snapshot", "tables": list(board.state.values())}, ensure_ascii=False))
+        while True:
+            await ws.receive_text()
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+    finally:
+        board.ui.discard(ws)
+
+
+@app.get("/api/tables")
+def tables_state():
+    return list(board.state.values())
+
+
+@app.post("/api/tables/{table}/ack")
+async def table_ack(table: str):
+    await board.ack(table)
+    return {"ok": True}
+
+
+@app.get("/tables")
+def tables_page():
+    return FileResponse(ROOT / "static" / "tables.html")
+
+
 @app.websocket("/ws/agent")
 async def ws_agent(ws: WebSocket, token: str = Query(""), agent_id: str = Query(...)):
     if not secrets.compare_digest(token, AGENT_TOKEN):
@@ -136,6 +207,8 @@ async def ws_agent(ws: WebSocket, token: str = Query(""), agent_id: str = Query(
                 conn.hello = msg
                 log.info("Агент '%s': ErpNet.FP=%s, апарати=%s", agent_id, msg.get("erpnetOk"),
                          [f"{p['id']} {p['manufacturer']} {p['model']}" for p in msg.get("printers", [])])
+            elif t == "event" and msg.get("event") == "table_button":
+                await board.button(agent_id, msg)
             elif t == "result":
                 fut = conn.pending.get(msg.get("id"))
                 if fut and not fut.done():
